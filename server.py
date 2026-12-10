@@ -433,22 +433,21 @@ _request_lineage_trackers: "OrderedDict[str, AgentLineageTracker]" = OrderedDict
 _MAX_REQUEST_TRACKERS = 256
 
 
-def _evict_idle_trackers() -> None:
-    """Keep the tracker cache bounded without losing uncommitted state.
+def _make_room_for_tracker() -> bool:
+    """Ensure there is space for one more tracker; return False if there is none.
 
-    Only trackers with nothing tracked are evicted (least recently used first);
-    a tracker holding pending assets is never dropped, because that would
-    silently lose a user's tracked tables before they commit.
+    Only idle trackers (nothing tracked) are evicted, least recently used
+    first. A tracker holding pending assets is never dropped, because that
+    would silently lose a user's tracked tables before they commit. If every
+    cached tracker has pending assets the cache is genuinely full and the
+    caller must reject the new identity, which keeps memory bounded.
     """
-    excess = len(_request_lineage_trackers) - _MAX_REQUEST_TRACKERS
-    if excess <= 0:
-        return
     for key in list(_request_lineage_trackers):
-        if excess <= 0:
+        if len(_request_lineage_trackers) < _MAX_REQUEST_TRACKERS:
             break
         if not _request_lineage_trackers[key].accessed_assets:
             del _request_lineage_trackers[key]
-            excess -= 1
+    return len(_request_lineage_trackers) < _MAX_REQUEST_TRACKERS
 
 
 def get_lineage_tracker() -> Optional[AgentLineageTracker]:
@@ -472,13 +471,16 @@ def get_lineage_tracker() -> Optional[AgentLineageTracker]:
     client = get_api_client()
     tracker = _request_lineage_trackers.get(key)
     if tracker is None:
+        # Make room *before* inserting so the new entry can never be the one evicted.
+        if not _make_room_for_tracker():
+            debug_print("Lineage tracker cache full of pending assets; rejecting new identity")
+            return None
         tracker = AgentLineageTracker(
             bigeye_client=client,
             workspace_id=workspace_id,
             debug=config.get("debug", False),
         )
         _request_lineage_trackers[key] = tracker
-        _evict_idle_trackers()
     else:
         _request_lineage_trackers.move_to_end(key)
         tracker.bigeye_client = client
@@ -2827,7 +2829,7 @@ async def lineage_track_data_access(
     if not lineage_tracker:
         return {
             'error': 'Lineage tracker not initialized',
-            'hint': 'Authentication may have failed'
+            'hint': 'Authentication may have failed, or the server is at its lineage tracking capacity (other users hold uncommitted assets); retry later'
         }
     
     try:
@@ -2869,7 +2871,7 @@ async def lineage_get_tracking_status() -> Dict[str, Any]:
     if not lineage_tracker:
         return {
             'error': 'Lineage tracker not initialized',
-            'hint': 'Authentication may have failed'
+            'hint': 'Authentication may have failed, or the server is at its lineage tracking capacity (other users hold uncommitted assets); retry later'
         }
     
     try:
@@ -2921,7 +2923,7 @@ async def lineage_commit_agent(
     if not lineage_tracker:
         return {
             'error': 'Lineage tracker not initialized',
-            'hint': 'Authentication may have failed'
+            'hint': 'Authentication may have failed, or the server is at its lineage tracking capacity (other users hold uncommitted assets); retry later'
         }
     
     try:
@@ -2955,7 +2957,7 @@ async def lineage_clear_tracked_assets() -> Dict[str, Any]:
     if not lineage_tracker:
         return {
             'error': 'Lineage tracker not initialized',
-            'hint': 'Authentication may have failed'
+            'hint': 'Authentication may have failed, or the server is at its lineage tracking capacity (other users hold uncommitted assets); retry later'
         }
     
     try:
@@ -3004,7 +3006,7 @@ async def lineage_cleanup_agent_edges(
     if not lineage_tracker:
         return {
             'error': 'Lineage tracker not initialized',
-            'hint': 'Authentication may have failed'
+            'hint': 'Authentication may have failed, or the server is at its lineage tracking capacity (other users hold uncommitted assets); retry later'
         }
     
     try:
