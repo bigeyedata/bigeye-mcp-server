@@ -433,6 +433,24 @@ _request_lineage_trackers: "OrderedDict[str, AgentLineageTracker]" = OrderedDict
 _MAX_REQUEST_TRACKERS = 256
 
 
+def _evict_idle_trackers() -> None:
+    """Keep the tracker cache bounded without losing uncommitted state.
+
+    Only trackers with nothing tracked are evicted (least recently used first);
+    a tracker holding pending assets is never dropped, because that would
+    silently lose a user's tracked tables before they commit.
+    """
+    excess = len(_request_lineage_trackers) - _MAX_REQUEST_TRACKERS
+    if excess <= 0:
+        return
+    for key in list(_request_lineage_trackers):
+        if excess <= 0:
+            break
+        if not _request_lineage_trackers[key].accessed_assets:
+            del _request_lineage_trackers[key]
+            excess -= 1
+
+
 def get_lineage_tracker() -> Optional[AgentLineageTracker]:
     """Return the lineage tracker for the calling identity.
 
@@ -460,8 +478,7 @@ def get_lineage_tracker() -> Optional[AgentLineageTracker]:
             debug=config.get("debug", False),
         )
         _request_lineage_trackers[key] = tracker
-        while len(_request_lineage_trackers) > _MAX_REQUEST_TRACKERS:
-            _request_lineage_trackers.popitem(last=False)
+        _evict_idle_trackers()
     else:
         _request_lineage_trackers.move_to_end(key)
         tracker.bigeye_client = client
