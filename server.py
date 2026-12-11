@@ -322,6 +322,16 @@ mcp = FastMCP(
 # get_api_client() applies to that request's client.
 _workspace_override: ContextVar[Optional[int]] = ContextVar("bigeye_workspace_override", default=None)
 _NO_WORKSPACE_PARAM = {"list_resources", "get_health_status", "get_current_user", "list_workspaces"}
+# These keep per-identity state across calls (track, then commit) in a tracker tied to one
+# workspace, so a per-call workspace_id would not reach it. Not offered until the tracker
+# is keyed on the override.
+_NO_WORKSPACE_PARAM |= {
+    "lineage_track_data_access",
+    "lineage_get_tracking_status",
+    "lineage_commit_agent",
+    "lineage_clear_tracked_assets",
+    "lineage_cleanup_agent_edges",
+}
 
 
 def _with_workspace_param(fn):
@@ -354,6 +364,9 @@ _register_tool = mcp.tool
 
 
 def _tool(*targs, **tkwargs):
+    # Bare ``@mcp.tool`` form: the function is passed directly.
+    if len(targs) == 1 and not tkwargs and callable(targs[0]):
+        return _register_tool(_with_workspace_param(targs[0]))
     register = _register_tool(*targs, **tkwargs)
     return lambda fn: register(_with_workspace_param(fn))
 
