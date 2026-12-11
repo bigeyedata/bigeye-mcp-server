@@ -13,6 +13,9 @@ class RequestCredentials(TypedDict):
     auth_scheme: NotRequired[str]
     # Workspaces the OAuth user can access: [{"id": int, "name": str}]
     workspaces: NotRequired[list]
+    # Stable Bigeye user id (tokeninfo `sub`) for OAuth requests. Unlike the bearer
+    # token it survives refresh, so per-user server state can be keyed on it.
+    user_id: NotRequired[str]
 
 
 class DisallowedUrlError(ValueError):

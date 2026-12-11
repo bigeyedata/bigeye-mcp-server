@@ -535,8 +535,9 @@ def get_lineage_tracker() -> Optional[AgentLineageTracker]:
     """Return the lineage tracker for the calling identity.
 
     Over HTTP many users share this process, so accessed assets must never be
-    shared between them: each distinct credential set gets its own tracker,
-    keyed on a hash (never the raw secret). With stdio / env credentials there
+    shared between them: each distinct identity gets its own tracker, keyed on a
+    hash (never a raw secret). OAuth requests key on user id + instance + workspace;
+    API-key requests key on the credentials. With stdio / env credentials there
     is a single user, so one process-wide tracker is correct.
     """
     creds = current_credentials.get(None)
@@ -546,9 +547,18 @@ def get_lineage_tracker() -> Optional[AgentLineageTracker]:
     workspace_id = creds.get("workspace_id")
     if not workspace_id:
         return None
-    key = hashlib.sha256(
-        f"{url}\0{workspace_id}\0{creds.get('api_key')}".encode()
-    ).hexdigest()
+    user_id = creds.get("user_id")
+    if user_id:
+        # OAuth: bearer tokens rotate on refresh, so key on the stable user id (never
+        # the token) or one user would get a new tracker, and lose pending assets, per token.
+        identity = f"oauth-user\0{url}\0{user_id}\0{workspace_id}"
+    else:
+        # No stable user id: key on the credential itself, but in a namespace chosen by the
+        # scheme, so a bearer token can never share a tracker with an API key (or vice versa),
+        # even if the two strings happened to be equal.
+        scheme = "oauth-token" if creds.get("auth_scheme") == "bearer" else "apikey"
+        identity = f"{scheme}\0{url}\0{workspace_id}\0{creds.get('api_key')}"
+    key = hashlib.sha256(identity.encode()).hexdigest()
     client = get_api_client()
     tracker = _request_lineage_trackers.get(key)
     if tracker is None:
