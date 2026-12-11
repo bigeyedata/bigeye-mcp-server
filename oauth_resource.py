@@ -52,9 +52,13 @@ def _is_allowed_instance_url(url: str) -> bool:
     try:
         parts = urlsplit(url)
         host = (parts.hostname or "").lower()
+        parts.port  # raises ValueError for a non-numeric or out-of-range port
     except ValueError:
         return False
     if not host or parts.username or parts.password:
+        return False
+    # The URL is joined with fixed API paths, so it must be a bare origin.
+    if parts.path not in ("", "/") or parts.query or parts.fragment:
         return False
     return parts.scheme == "https" or (parts.scheme == "http" and host in _LOOPBACK_HOSTS)
 
