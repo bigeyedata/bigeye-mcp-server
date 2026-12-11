@@ -304,15 +304,17 @@ class OAuthResourceMiddleware:
         # Tokens are user-scoped, so the workspace comes from the user's stored default.
         workspaces = workspaces_from_tokeninfo(info)
         preferred = await self.default_fetcher(base, token) if workspaces else None
-        ctx = current_credentials.set(
-            {
-                "api_key": token,
-                "workspace_id": resolve_default_workspace(workspaces, preferred),
-                "workspaces": workspaces,
-                "url": base,
-                "auth_scheme": "bearer",
-            }
-        )
+        credentials = {
+            "api_key": token,
+            "workspace_id": resolve_default_workspace(workspaces, preferred),
+            "workspaces": workspaces,
+            "url": base,
+            "auth_scheme": "bearer",
+        }
+        sub = info.get("sub")
+        if isinstance(sub, (str, int)) and not isinstance(sub, bool) and str(sub).strip():
+            credentials["user_id"] = str(sub).strip()
+        ctx = current_credentials.set(credentials)
         # Rewrite so the single FastMCP app serves every instance. FastMCP routes
         # exactly "/mcp" with no redirect; clients drop Authorization on redirects.
         scope = dict(scope, path="/mcp", raw_path=b"/mcp")
