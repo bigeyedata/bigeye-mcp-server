@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 
 # Import our modules
 from auth import BigeyeAuthClient
-from bigeye_api import BigeyeAPIClient
+from bigeye_api import BigeyeAPIClient, no_workspace_message
 from config import config
 from oauth_resource import OAuthResourceMiddleware
 from request_credentials import DisallowedUrlError, current_credentials, normalize_url
@@ -350,6 +350,18 @@ def _with_workspace_param(fn):
 
     @functools.wraps(fn)
     async def wrapper(*args, workspace_id: Optional[int] = None, **kwargs):
+        # Many client methods call make_request() without resolving a workspace, so an
+        # OAuth user with no saved default would send no x-bigeye-workspace-id header and
+        # land in whatever the backend picks. Check once here, for every wrapped tool.
+        creds = current_credentials.get(None)
+        if (
+            creds is not None
+            and creds.get("auth_scheme") == "bearer"
+            and workspace_id is None
+            and _workspace_override.get() is None
+            and not creds.get("workspace_id")
+        ):
+            return {"error": True, "message": no_workspace_message(creds.get("workspaces"))}
         if workspace_id is None:
             # Not overridden here: keep any override from an outer tool that called us.
             return await fn(*args, **kwargs)

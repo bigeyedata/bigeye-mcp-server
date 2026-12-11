@@ -13,6 +13,17 @@ from telemetry import SERVER_VERSION, trace_propagation_headers
 
 DEBUG = os.environ.get("BIGEYE_DEBUG", "").lower() in ("true", "1", "yes")
 
+def no_workspace_message(workspaces: Optional[List[Dict[str, Any]]]) -> str:
+    """Tell the model how to pick a workspace when an OAuth user has none selected."""
+    listing = "; ".join(f"{w['id']}: {w['name']}" for w in workspaces or [])
+    return (
+        "No workspace selected. Your workspaces: "
+        + (listing or "none")
+        + ". Ask the user which one to use, then pass workspace_id to the tool "
+        "or call switch_workspace to set a default."
+    )
+
+
 class BigeyeAPIClient:
     """Client for interacting with the Bigeye API."""
     
@@ -41,13 +52,7 @@ class BigeyeAPIClient:
         Raises a transport-specific error if neither is set."""
         ws = workspace_id if workspace_id is not None else self.workspace_id
         if not ws and self.auth_scheme == "bearer":
-            listing = "; ".join(f"{w['id']}: {w['name']}" for w in self.workspaces)
-            raise ValueError(
-                "No workspace selected. Your workspaces: "
-                + (listing or "none")
-                + ". Ask the user which one to use, then pass workspace_id to the tool "
-                "or call switch_workspace to set a default."
-            )
+            raise ValueError(no_workspace_message(self.workspaces))
         if not ws:
             hint = (
                 "Send a valid integer in the x-bigeye-workspace-id request header."
