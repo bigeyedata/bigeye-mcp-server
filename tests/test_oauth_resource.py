@@ -170,8 +170,17 @@ async def test_api_client_scheme_header(monkeypatch):
 def test_bad_instances_env_falls_back(monkeypatch):
     from oauth_resource import load_instances
 
-    for bad in ("not json", "[1,2]", '{"a": "ftp://x"}', "{}"):
+    for bad in (
+        "not json", "[1,2]", '{"a": "ftp://x"}', "{}",
+        '{"a": "http://app.bigeye.com"}',            # plaintext to a non-loopback host
+        '{"a": "http://localhost.evil.com"}',        # lookalike host
+        '{"a": "https://user:pw@app.bigeye.com"}',   # credentials in the URL
+        '{"app": "https://app.bigeye.com", "b": "http://10.0.0.5"}',  # one bad entry rejects the map
+    ):
         monkeypatch.setenv("BIGEYE_INSTANCES", bad)
         assert load_instances() == {"app": "https://app.bigeye.com"}
     monkeypatch.setenv("BIGEYE_INSTANCES", '{"x": "https://x.example.com/"}')
     assert load_instances() == {"x": "https://x.example.com"}
+    # Plain http is fine for loopback, for local development.
+    monkeypatch.setenv("BIGEYE_INSTANCES", '{"a": "http://localhost:8080", "b": "http://127.0.0.1:9", "c": "http://[::1]:9"}')
+    assert set(load_instances()) == {"a", "b", "c"}
