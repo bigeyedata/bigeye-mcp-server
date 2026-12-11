@@ -11,6 +11,8 @@ import os
 import re
 import sys
 import json
+import hashlib
+from collections import OrderedDict
 from typing import Optional, Dict, Any, List
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
@@ -391,7 +393,7 @@ async def _resolve_table(
 # Initialize clients
 auth_client = BigeyeAuthClient()
 api_client = None
-lineage_tracker = None
+_env_lineage_tracker = None
 
 # Initialize with configured credentials
 debug_print(f"Using configured authentication: {config['api_url']}")
@@ -409,7 +411,7 @@ api_client = BigeyeAPIClient(
     workspace_id=config.get("workspace_id")
 )
 if config.get("workspace_id"):
-    lineage_tracker = AgentLineageTracker(
+    _env_lineage_tracker = AgentLineageTracker(
         bigeye_client=api_client,
         workspace_id=config["workspace_id"],
         debug=config.get("debug", False)
@@ -426,6 +428,64 @@ def get_api_client() -> BigeyeAPIClient:
             per_request=True,
         )
     return api_client
+
+_request_lineage_trackers: "OrderedDict[str, AgentLineageTracker]" = OrderedDict()
+_MAX_REQUEST_TRACKERS = 256
+
+
+def _make_room_for_tracker() -> bool:
+    """Ensure there is space for one more tracker; return False if there is none.
+
+    Only idle trackers (nothing tracked) are evicted, least recently used
+    first. A tracker holding pending assets is never dropped, because that
+    would silently lose a user's tracked tables before they commit. If every
+    cached tracker has pending assets the cache is genuinely full and the
+    caller must reject the new identity, which keeps memory bounded.
+    """
+    for key in list(_request_lineage_trackers):
+        if len(_request_lineage_trackers) < _MAX_REQUEST_TRACKERS:
+            break
+        if not _request_lineage_trackers[key].accessed_assets:
+            del _request_lineage_trackers[key]
+    return len(_request_lineage_trackers) < _MAX_REQUEST_TRACKERS
+
+
+def get_lineage_tracker() -> Optional[AgentLineageTracker]:
+    """Return the lineage tracker for the calling identity.
+
+    Over HTTP many users share this process, so accessed assets must never be
+    shared between them: each distinct credential set gets its own tracker,
+    keyed on a hash (never the raw secret). With stdio / env credentials there
+    is a single user, so one process-wide tracker is correct.
+    """
+    creds = current_credentials.get(None)
+    if creds is None:
+        return _env_lineage_tracker
+    url = creds.get("url") or config["api_url"]
+    workspace_id = creds.get("workspace_id")
+    if not workspace_id:
+        return None
+    key = hashlib.sha256(
+        f"{url}\0{workspace_id}\0{creds.get('api_key')}".encode()
+    ).hexdigest()
+    client = get_api_client()
+    tracker = _request_lineage_trackers.get(key)
+    if tracker is None:
+        # Make room *before* inserting so the new entry can never be the one evicted.
+        if not _make_room_for_tracker():
+            debug_print("Lineage tracker cache full of pending assets; rejecting new identity")
+            return None
+        tracker = AgentLineageTracker(
+            bigeye_client=client,
+            workspace_id=workspace_id,
+            debug=config.get("debug", False),
+        )
+        _request_lineage_trackers[key] = tracker
+    else:
+        _request_lineage_trackers.move_to_end(key)
+        tracker.bigeye_client = client
+    return tracker
+
 
 # Authentication status resource
 @mcp.resource("bigeye://auth/status")
@@ -2765,10 +2825,11 @@ async def lineage_track_data_access(
         ])
     """
     
+    lineage_tracker = get_lineage_tracker()
     if not lineage_tracker:
         return {
             'error': 'Lineage tracker not initialized',
-            'hint': 'Authentication may have failed'
+            'hint': 'Authentication may have failed, or the server is at its lineage tracking capacity (other users hold uncommitted assets); retry later'
         }
     
     try:
@@ -2806,10 +2867,11 @@ async def lineage_get_tracking_status() -> Dict[str, Any]:
         Dictionary containing tracking status and tracked assets
     """
     
+    lineage_tracker = get_lineage_tracker()
     if not lineage_tracker:
         return {
             'error': 'Lineage tracker not initialized',
-            'hint': 'Authentication may have failed'
+            'hint': 'Authentication may have failed, or the server is at its lineage tracking capacity (other users hold uncommitted assets); retry later'
         }
     
     try:
@@ -2857,10 +2919,11 @@ async def lineage_commit_agent(
         print(f"Created {result['edges_created']} lineage edges")
     """
     
+    lineage_tracker = get_lineage_tracker()
     if not lineage_tracker:
         return {
             'error': 'Lineage tracker not initialized',
-            'hint': 'Authentication may have failed'
+            'hint': 'Authentication may have failed, or the server is at its lineage tracking capacity (other users hold uncommitted assets); retry later'
         }
     
     try:
@@ -2890,10 +2953,11 @@ async def lineage_clear_tracked_assets() -> Dict[str, Any]:
         Dictionary confirming the clear operation
     """
     
+    lineage_tracker = get_lineage_tracker()
     if not lineage_tracker:
         return {
             'error': 'Lineage tracker not initialized',
-            'hint': 'Authentication may have failed'
+            'hint': 'Authentication may have failed, or the server is at its lineage tracking capacity (other users hold uncommitted assets); retry later'
         }
     
     try:
@@ -2938,10 +3002,11 @@ async def lineage_cleanup_agent_edges(
         print(f"Deleted {result['edges_deleted']} old edges")
     """
     
+    lineage_tracker = get_lineage_tracker()
     if not lineage_tracker:
         return {
             'error': 'Lineage tracker not initialized',
-            'hint': 'Authentication may have failed'
+            'hint': 'Authentication may have failed, or the server is at its lineage tracking capacity (other users hold uncommitted assets); retry later'
         }
     
     try:

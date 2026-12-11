@@ -344,4 +344,4 @@ See [tests/README.md](tests/README.md) for details on the test suite.
 - Check logs: `./bigeye-mcp.sh logs`
 
 ### `~/.bigeye-mcp` Directory
-The `docker-compose.yml` mounts `~/.bigeye-mcp` into the container for persistent credential storage. Docker will create this directory automatically if it doesn't exist. You don't need to put anything in it manually — it's used internally by the server.
+The `docker-compose.yml` mounts `~/.bigeye-mcp` into the container for small amounts of persistent server state (for example the anonymous telemetry install ID). API keys are not stored there. Docker will create this directory automatically if it doesn't exist. You don't need to put anything in it manually.
