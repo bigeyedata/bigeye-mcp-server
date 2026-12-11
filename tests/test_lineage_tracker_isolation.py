@@ -176,3 +176,15 @@ def test_oauth_without_user_id_never_shares_with_an_equal_apikey():
     # and neither side evicts or merges the other
     assert _tracker_for("same-string") is apikey_tracker
     assert _oauth_tracker(None, "same-string") is bearer_tracker
+
+
+def test_user_id_identity_never_collides_with_a_tokenless_fallback():
+    """A user with sub="1" in workspace 1 vs a no-sub bearer token whose value is "1":
+    the two key forms put different fields in the same positions, so they need
+    separate namespaces."""
+    server._request_lineage_trackers.clear()
+    by_user = _oauth_tracker("1", "irrelevant", workspace_id=1)
+    by_token = _oauth_tracker(None, "1", workspace_id=1)
+    assert by_user is not by_token
+    by_user.track_asset_access(["DB.S.ORDERS"])
+    assert by_token.get_tracked_assets()["total_tables"] == 0
