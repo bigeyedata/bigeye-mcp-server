@@ -345,3 +345,13 @@ See [tests/README.md](tests/README.md) for details on the test suite.
 
 ### `~/.bigeye-mcp` Directory
 The `docker-compose.yml` mounts `~/.bigeye-mcp` into the container for small amounts of persistent server state (for example the anonymous telemetry install ID). API keys are not stored there. Docker will create this directory automatically if it doesn't exist. You don't need to put anything in it manually.
+
+## OAuth 2.1 (streamable-HTTP transport)
+
+With `MCP_TRANSPORT=streamable-http`, the server is also an OAuth 2.1 resource server at `/mcp/<instance>` (e.g. `/mcp/app`), alongside the existing `Authorization: apikey …` flow on `/mcp`.
+
+- `BIGEYE_INSTANCES` — JSON map of instance name → https base URL; plain `http` is accepted only for `localhost`, `127.0.0.1` and `[::1]` (default `{"app": "https://app.bigeye.com"}`).
+- `BIGEYE_MCP_PUBLIC_URL` — public base URL of this gateway (default `https://mcpgateway.bigeye.com`). The protected-resource `resource` and the `tokeninfo` audience check are `<public url>/mcp/<instance>`.
+- `GET /.well-known/oauth-protected-resource/mcp/<instance>` serves the protected resource metadata.
+- Missing/invalid token → `401` with `WWW-Authenticate: Bearer scope="bigeye:mcp offline_access", resource_metadata="…"`; valid token without `bigeye:mcp` → `403 insufficient_scope`; `tokeninfo` unreachable/5xx → `503`.
+- Bearer tokens are validated against `<instance>/api/v1/oauth2/tokeninfo` (cached ~60s by token hash) and sent only to that instance.

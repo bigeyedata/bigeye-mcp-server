@@ -21,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 from auth import BigeyeAuthClient
 from bigeye_api import BigeyeAPIClient
 from config import config
+from oauth_resource import OAuthResourceMiddleware
 from request_credentials import DisallowedUrlError, current_credentials, normalize_url
 from lineage_tracker import AgentLineageTracker
 from telemetry import init_telemetry, instrument_tools
@@ -426,6 +427,7 @@ def get_api_client() -> BigeyeAPIClient:
             api_key=creds.get("api_key"),
             workspace_id=creds.get("workspace_id"),
             per_request=True,
+            auth_scheme=creds.get("auth_scheme", "apikey"),
         )
     return api_client
 
@@ -5219,6 +5221,10 @@ class PerRequestCredentialsMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+        if current_credentials.get(None) is not None:
+            # already authenticated by OAuthResourceMiddleware
+            await self.app(scope, receive, send)
+            return
         headers = {
             k.decode("latin-1").lower(): v.decode("latin-1")
             for k, v in scope.get("headers", [])
@@ -5259,6 +5265,7 @@ if __name__ == "__main__":
 
         app = mcp.streamable_http_app()
         app.add_middleware(PerRequestCredentialsMiddleware)
+        app.add_middleware(OAuthResourceMiddleware)
         uvicorn.run(app, host=mcp.settings.host, port=mcp.settings.port)
     else:
         mcp.run(transport=transport)

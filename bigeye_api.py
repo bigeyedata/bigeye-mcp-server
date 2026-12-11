@@ -16,7 +16,7 @@ DEBUG = os.environ.get("BIGEYE_DEBUG", "").lower() in ("true", "1", "yes")
 class BigeyeAPIClient:
     """Client for interacting with the Bigeye API."""
     
-    def __init__(self, api_url: str = "https://staging.bigeye.com", api_key: Optional[str] = None, workspace_id: Optional[int] = None, per_request: bool = False):
+    def __init__(self, api_url: str = "https://staging.bigeye.com", api_key: Optional[str] = None, workspace_id: Optional[int] = None, per_request: bool = False, auth_scheme: str = "apikey"):
         """Initialize the Bigeye API client.
 
         Args:
@@ -31,6 +31,8 @@ class BigeyeAPIClient:
         self.api_key = api_key
         self.workspace_id = workspace_id
         self.per_request = per_request
+        # "apikey" for Bigeye PATs, "bearer" for OAuth access tokens
+        self.auth_scheme = auth_scheme
 
     def _resolve_workspace_id(self, workspace_id: Optional[int] = None) -> int:
         """Resolve the workspace ID for a request: an explicit argument wins,
@@ -70,8 +72,9 @@ class BigeyeAPIClient:
         
         headers = {}
         if self.api_key:
-            # don't change this to Bearer, it's apikey
-            headers["Authorization"] = f"apikey {self.api_key}"
+            # PATs use the "apikey" scheme; only OAuth access tokens use Bearer
+            scheme = "Bearer" if self.auth_scheme == "bearer" else "apikey"
+            headers["Authorization"] = f"{scheme} {self.api_key}"
         
         # Add workspace_id as a header if configured
         if self.workspace_id:
