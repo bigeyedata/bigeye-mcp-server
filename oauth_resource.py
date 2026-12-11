@@ -143,6 +143,47 @@ async def fetch_tokeninfo(base_url: str, token: str) -> Optional[dict]:
     return body if isinstance(body, dict) else None
 
 
+async def fetch_default_workspace(base_url: str, token: str) -> Optional[int]:
+    """The user's stored default workspace (UserAuth.userPreferences.latestWorkspaceId).
+
+    Read fresh on every request, not cached: the gateway runs several replicas, so a
+    per-process cache would serve a stale default right after switch_workspace.
+    Any failure yields None; the caller then falls back to the remaining rules.
+    """
+    try:
+        async with httpx.AsyncClient(timeout=TOKENINFO_TIMEOUT_SECONDS) as client:
+            resp = await client.get(
+                f"{base_url}/auth", headers={"Authorization": f"Bearer {token}"}
+            )
+        if resp.status_code != 200:
+            return None
+        prefs = resp.json().get("userPreferences") or {}
+        ws = prefs.get("latestWorkspaceId")
+        return int(ws) if ws else None
+    except (httpx.HTTPError, ValueError, AttributeError, TypeError):
+        return None
+
+
+def workspaces_from_tokeninfo(info: dict) -> list:
+    out = []
+    for w in info.get("workspaces") or []:
+        try:
+            out.append({"id": int(w["id"]), "name": str(w.get("name", ""))})
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
+def resolve_default_workspace(workspaces: list, preferred: Optional[int]) -> Optional[int]:
+    """Stored default (if still accessible) -> the only workspace -> None."""
+    ids = {w["id"] for w in workspaces}
+    if preferred in ids:
+        return preferred
+    if len(ids) == 1:
+        return next(iter(ids))
+    return None
+
+
 def _scopes(info: dict) -> set:
     scope = info.get("scope", info.get("scopes", ""))
     if isinstance(scope, str):
@@ -153,12 +194,13 @@ def _scopes(info: dict) -> set:
 
 
 class OAuthResourceMiddleware:
-    def __init__(self, app, instances=None, base_url=None, cache=None, fetcher=None):
+    def __init__(self, app, instances=None, base_url=None, cache=None, fetcher=None, default_fetcher=None):
         self.app = app
         self.instances = instances if instances is not None else load_instances()
         self.base_url = (base_url if base_url is not None else public_base_url()).rstrip("/")
         self.cache = cache or TokenInfoCache()
         self.fetcher = fetcher or fetch_tokeninfo
+        self.default_fetcher = default_fetcher or fetch_default_workspace
 
     def resource_url(self, instance: str) -> str:
         return f"{self.base_url}/mcp/{instance}"
@@ -259,11 +301,14 @@ class OAuthResourceMiddleware:
             )
             return
 
-        # Workspace resolution is a follow-up PR (tokens are user-scoped).
+        # Tokens are user-scoped, so the workspace comes from the user's stored default.
+        workspaces = workspaces_from_tokeninfo(info)
+        preferred = await self.default_fetcher(base, token) if workspaces else None
         ctx = current_credentials.set(
             {
                 "api_key": token,
-                "workspace_id": None,
+                "workspace_id": resolve_default_workspace(workspaces, preferred),
+                "workspaces": workspaces,
                 "url": base,
                 "auth_scheme": "bearer",
             }

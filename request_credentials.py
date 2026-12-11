@@ -11,6 +11,8 @@ class RequestCredentials(TypedDict):
     url: Optional[str]
     # "apikey" (default when absent) or "bearer" for OAuth access tokens
     auth_scheme: NotRequired[str]
+    # Workspaces the OAuth user can access: [{"id": int, "name": str}]
+    workspaces: NotRequired[list]
 
 
 class DisallowedUrlError(ValueError):
