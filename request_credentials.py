@@ -1,6 +1,7 @@
 import os
 from contextvars import ContextVar
-from typing import FrozenSet, Optional, TypedDict
+from typing import FrozenSet, Optional
+from typing_extensions import NotRequired, TypedDict
 from urllib.parse import urlsplit
 
 
@@ -8,6 +9,8 @@ class RequestCredentials(TypedDict):
     api_key: str
     workspace_id: Optional[int]
     url: Optional[str]
+    # "apikey" (default when absent) or "bearer" for OAuth access tokens
+    auth_scheme: NotRequired[str]
 
 
 class DisallowedUrlError(ValueError):
