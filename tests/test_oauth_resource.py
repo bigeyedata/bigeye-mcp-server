@@ -377,3 +377,30 @@ async def test_list_workspaces_propagates_api_key_auth_errors(monkeypatch):
         assert "workspaces" not in result
     finally:
         current_credentials.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_oauth_user_without_default_gets_workspace_message_for_every_wrapped_tool(monkeypatch):
+    """Tools whose client methods never resolve a workspace must not send a headerless request."""
+    import server, bigeye_api
+
+    calls = []
+
+    async def spy(self, *a, **k):
+        calls.append(a)
+        return {}
+
+    monkeypatch.setattr(bigeye_api.BigeyeAPIClient, "make_request", spy)
+    token = current_credentials.set({"api_key": "t", "workspace_id": None, "url": "https://x",
+                                     "auth_scheme": "bearer", "workspaces": WS2})
+    try:
+        for name, args in (("list_dimensions", {}), ("get_lineage_graph", {"node_id": 1}),
+                           ("list_issues", {})):
+            out = await server.mcp.call_tool(name, args)
+            assert "No workspace selected" in str(out) and "2: Two" in str(out), name
+        assert calls == []
+        # An explicit workspace_id still goes through.
+        await server.mcp.call_tool("list_dimensions", {"workspace_id": 2})
+        assert calls
+    finally:
+        current_credentials.reset(token)
