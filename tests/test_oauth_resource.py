@@ -167,6 +167,106 @@ async def test_api_client_scheme_header(monkeypatch):
         assert seen["auth"] == expect
 
 
+# ---- workspace resolution ----
+from oauth_resource import resolve_default_workspace, workspaces_from_tokeninfo
+
+WS2 = [{"id": 1, "name": "One"}, {"id": 2, "name": "Two"}]
+
+
+def test_resolve_default_workspace_rules():
+    assert resolve_default_workspace(WS2, 2) == 2          # stored default
+    assert resolve_default_workspace(WS2, 99) is None       # stale default, several workspaces
+    assert resolve_default_workspace(WS2, None) is None
+    assert resolve_default_workspace(WS2[:1], None) == 1    # single workspace shortcut
+    assert resolve_default_workspace(WS2[:1], 99) == 1      # stale default, falls to single
+    assert resolve_default_workspace([], 5) is None
+
+
+def test_workspaces_from_tokeninfo_tolerates_junk():
+    info = {"workspaces": [{"id": "3", "name": "C"}, {"name": "no id"}, "x"]}
+    assert workspaces_from_tokeninfo(info) == [{"id": 3, "name": "C"}]
+
+
+def _ws_client(pref, workspaces):
+    async def fetcher(base, token):
+        return {"active": True, "resource": RES, "scope": "bigeye:mcp", "workspaces": workspaces}
+
+    async def default(base, token):
+        return pref
+
+    app = Starlette(routes=[Route("/mcp", echo, methods=["POST"])])
+    app.add_middleware(
+        OAuthResourceMiddleware,
+        instances={"app": "https://app.bigeye.com"},
+        base_url=BASE,
+        fetcher=fetcher,
+        default_fetcher=default,
+    )
+    return TestClient(app)
+
+
+def test_middleware_sets_stored_default_and_workspaces():
+    r = _ws_client(2, WS2).post("/mcp/app", headers={"Authorization": "Bearer t"})
+    assert r.json()["creds"]["workspace_id"] == 2
+    assert r.json()["creds"]["workspaces"] == WS2
+
+
+def test_middleware_no_default_with_multiple_workspaces():
+    r = _ws_client(None, WS2).post("/mcp/app", headers={"Authorization": "Bearer t"})
+    assert r.json()["creds"]["workspace_id"] is None
+
+
+def test_client_message_lists_workspaces_for_bearer():
+    import bigeye_api
+
+    c = bigeye_api.BigeyeAPIClient("https://x", "k", None, per_request=True,
+                                   auth_scheme="bearer", workspaces=WS2)
+    with pytest.raises(ValueError) as e:
+        c._resolve_workspace_id()
+    msg = str(e.value)
+    assert "1: One" in msg and "2: Two" in msg and "switch_workspace" in msg
+
+
+def test_explicit_workspace_wins_and_selects_header():
+    import bigeye_api
+
+    c = bigeye_api.BigeyeAPIClient("https://x", "k", 1, per_request=True,
+                                   auth_scheme="bearer", workspaces=WS2)
+    assert c._resolve_workspace_id(2) == 2
+    assert c.workspace_id == 2
+
+
+@pytest.mark.asyncio
+async def test_every_workspace_tool_accepts_workspace_id_and_override_reaches_client():
+    import server
+
+    tools = {t.name: t for t in await server.mcp.list_tools()}
+    assert "workspace_id" in tools["list_issues"].inputSchema["properties"]
+    assert "workspace_id" in tools["get_issue"].inputSchema["properties"]
+    assert "workspace_id" not in tools["list_workspaces"].inputSchema["properties"]
+    assert "workspace_id" not in tools["get_current_user"].inputSchema["properties"]
+
+    seen = {}
+
+    async def fake_fetch(self, **kw):
+        seen["ws"] = self.workspace_id
+        return {"issues": []}
+
+    import bigeye_api
+    orig = bigeye_api.BigeyeAPIClient.fetch_issues
+    bigeye_api.BigeyeAPIClient.fetch_issues = fake_fetch
+    token = current_credentials.set({"api_key": "t", "workspace_id": 1, "url": "https://x",
+                                     "auth_scheme": "bearer", "workspaces": WS2})
+    try:
+        await server.mcp.call_tool("list_issues", {"workspace_id": 2})
+        assert seen["ws"] == 2
+        await server.mcp.call_tool("list_issues", {})
+        assert seen["ws"] == 1
+    finally:
+        current_credentials.reset(token)
+        bigeye_api.BigeyeAPIClient.fetch_issues = orig
+
+
 def test_bad_instances_env_falls_back(monkeypatch):
     from oauth_resource import load_instances
 

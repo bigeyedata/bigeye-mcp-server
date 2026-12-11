@@ -355,3 +355,7 @@ With `MCP_TRANSPORT=streamable-http`, the server is also an OAuth 2.1 resource s
 - `GET /.well-known/oauth-protected-resource/mcp/<instance>` serves the protected resource metadata.
 - Missing/invalid token → `401` with `WWW-Authenticate: Bearer scope="bigeye:mcp offline_access", resource_metadata="…"`; valid token without `bigeye:mcp` → `403 insufficient_scope`; `tokeninfo` unreachable/5xx → `503`.
 - Bearer tokens are validated against `<instance>/api/v1/oauth2/tokeninfo` (cached ~60s by token hash) and sent only to that instance.
+
+### Workspaces over OAuth
+
+OAuth tokens are user-scoped, so a workspace is resolved per request: an explicit `workspace_id` tool argument, then the user's saved default (`latestWorkspaceId` user preference, read from `/auth`), then their only workspace; otherwise the tool returns a message listing the workspaces. Use `list_workspaces` to see them and `switch_workspace` to save a default (it is the same preference the Bigeye web app uses to choose the workspace it opens in).
