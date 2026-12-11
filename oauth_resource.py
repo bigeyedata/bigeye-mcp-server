@@ -17,6 +17,7 @@ import sys
 import time
 from collections import OrderedDict
 from typing import Dict, Optional, Tuple
+from urllib.parse import urlsplit
 
 import httpx
 from starlette.responses import JSONResponse
@@ -40,6 +41,24 @@ _METADATA_PATH_RE = re.compile(
 )
 
 
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def _is_allowed_instance_url(url: str) -> bool:
+    """Bearer tokens are sent to these URLs, so they must be https.
+
+    Plain http is allowed only for loopback hosts, for local development.
+    """
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return False
+    if not host or parts.username or parts.password:
+        return False
+    return parts.scheme == "https" or (parts.scheme == "http" and host in _LOOPBACK_HOSTS)
+
+
 def load_instances() -> Dict[str, str]:
     """Instance map from BIGEYE_INSTANCES (JSON object name -> https base URL)."""
     default = {"app": "https://app.bigeye.com"}
@@ -50,8 +69,8 @@ def load_instances() -> Dict[str, str]:
     try:
         data = json.loads(raw)
         parsed = {str(k): str(v).rstrip("/") for k, v in data.items()}
-        if not parsed or not all(v.startswith(("https://", "http://")) for v in parsed.values()):
-            raise ValueError("values must be http(s) URLs")
+        if not parsed or not all(_is_allowed_instance_url(v) for v in parsed.values()):
+            raise ValueError("instance URLs must be https (http only for localhost)")
         return parsed
     except (ValueError, AttributeError) as e:
         print(f"[oauth] ignoring invalid BIGEYE_INSTANCES ({type(e).__name__}); using default", file=sys.stderr)
