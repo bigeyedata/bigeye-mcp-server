@@ -9,6 +9,11 @@ environment variables from Claude Desktop configuration.
 from mcp.server.fastmcp import FastMCP, Context
 import os
 import re
+import inspect
+import functools
+from contextvars import ContextVar
+from typing import Annotated
+from pydantic import Field
 import sys
 import json
 import hashlib
@@ -19,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 
 # Import our modules
 from auth import BigeyeAuthClient
-from bigeye_api import BigeyeAPIClient
+from bigeye_api import BigeyeAPIClient, no_workspace_message
 from config import config
 from oauth_resource import OAuthResourceMiddleware
 from request_credentials import DisallowedUrlError, current_credentials, normalize_url
@@ -311,6 +316,78 @@ mcp = FastMCP(
     stateless_http=True,
 )
 
+# Every workspace-scoped tool accepts an optional `workspace_id` that targets one
+# workspace for that single call (so a user can ask about several workspaces in a
+# session). The wrapper strips it from the call and parks it in a contextvar that
+# get_api_client() applies to that request's client.
+_workspace_override: ContextVar[Optional[int]] = ContextVar("bigeye_workspace_override", default=None)
+_NO_WORKSPACE_PARAM = {"list_resources", "get_health_status", "get_current_user", "list_workspaces"}
+# These keep per-identity state across calls (track, then commit) in a tracker tied to one
+# workspace, so a per-call workspace_id would not reach it. Not offered until the tracker
+# is keyed on the override.
+_NO_WORKSPACE_PARAM |= {
+    "lineage_track_data_access",
+    "lineage_get_tracking_status",
+    "lineage_commit_agent",
+    "lineage_clear_tracked_assets",
+    "lineage_cleanup_agent_edges",
+}
+
+
+def _with_workspace_param(fn):
+    sig = inspect.signature(fn)
+    if fn.__name__ in _NO_WORKSPACE_PARAM or "workspace_id" in sig.parameters:
+        return fn
+    param = inspect.Parameter(
+        "workspace_id",
+        inspect.Parameter.KEYWORD_ONLY,
+        default=None,
+        annotation=Annotated[
+            Optional[int],
+            Field(description="Workspace to run this call against. Omit to use your default workspace (see list_workspaces / switch_workspace)."),
+        ],
+    )
+
+    @functools.wraps(fn)
+    async def wrapper(*args, workspace_id: Optional[int] = None, **kwargs):
+        # Many client methods call make_request() without resolving a workspace, so an
+        # OAuth user with no saved default would send no x-bigeye-workspace-id header and
+        # land in whatever the backend picks. Check once here, for every wrapped tool.
+        creds = current_credentials.get(None)
+        if (
+            creds is not None
+            and creds.get("auth_scheme") == "bearer"
+            and workspace_id is None
+            and _workspace_override.get() is None
+            and not creds.get("workspace_id")
+        ):
+            return {"error": True, "message": no_workspace_message(creds.get("workspaces"))}
+        if workspace_id is None:
+            # Not overridden here: keep any override from an outer tool that called us.
+            return await fn(*args, **kwargs)
+        token = _workspace_override.set(workspace_id)
+        try:
+            return await fn(*args, **kwargs)
+        finally:
+            _workspace_override.reset(token)
+
+    wrapper.__signature__ = sig.replace(parameters=[*sig.parameters.values(), param])
+    return wrapper
+
+
+_register_tool = mcp.tool
+
+
+def _tool(*targs, **tkwargs):
+    # Bare ``@mcp.tool`` form: the function is passed directly.
+    if len(targs) == 1 and not tkwargs and callable(targs[0]):
+        return _register_tool(_with_workspace_param(targs[0]))
+    register = _register_tool(*targs, **tkwargs)
+    return lambda fn: register(_with_workspace_param(fn))
+
+
+mcp.tool = _tool
+
 # Debug function
 def debug_print(message: str):
     """Print debug messages to stderr"""
@@ -422,12 +499,14 @@ def get_api_client() -> BigeyeAPIClient:
     """Get the API client, using per-request credentials when present."""
     creds = current_credentials.get(None)
     if creds is not None:
+        override = _workspace_override.get()
         return BigeyeAPIClient(
             api_url=creds.get("url") or config["api_url"],
             api_key=creds.get("api_key"),
-            workspace_id=creds.get("workspace_id"),
+            workspace_id=override if override is not None else creds.get("workspace_id"),
             per_request=True,
             auth_scheme=creds.get("auth_scheme", "apikey"),
+            workspaces=creds.get("workspaces"),
         )
     return api_client
 
@@ -887,6 +966,42 @@ async def get_current_user() -> Dict[str, Any]:
         "companyId": result.get("companyId"),
         "workspaces": result.get("workspaces"),
     }
+
+def _require_oauth_client() -> Optional[BigeyeAPIClient]:
+    client = get_api_client()
+    return client if client.auth_scheme == "bearer" else None
+
+
+@mcp.tool()
+async def list_workspaces() -> Dict[str, Any]:
+    """List the Bigeye workspaces you can access, and which one is the current default. Pass a workspace's id as workspace_id to any tool to target it, or call switch_workspace to change the default."""
+    client = get_api_client()
+    if client.auth_scheme != "bearer":
+        user = await client.fetch_current_user()
+        if user.get("error"):
+            return user
+        return {"workspaces": user.get("workspaces"), "current_workspace_id": client.workspace_id}
+    return {"workspaces": client.workspaces, "current_workspace_id": client.workspace_id or None}
+
+
+@mcp.tool()
+async def switch_workspace(workspace_id: int) -> Dict[str, Any]:
+    """Set the default workspace used by tools when no workspace_id is passed. Saved to your Bigeye user preferences, so it persists across sessions (and is also the workspace the Bigeye web app opens in)."""
+    client = _require_oauth_client()
+    if client is None:
+        return {"error": True, "message": "switch_workspace is only available with OAuth sign-in. Set BIGEYE_WORKSPACE_ID or send x-bigeye-workspace-id instead."}
+    match = next((w for w in client.workspaces if w["id"] == workspace_id), None)
+    if match is None:
+        return {"error": True, "message": f"Workspace {workspace_id} is not accessible. Your workspaces: " + ", ".join(f"{w['id']}: {w['name']}" for w in client.workspaces)}
+    result = await client.make_request(
+        "/api/v1/user-preferences/single",
+        method="PUT",
+        json_data={"key": "latestWorkspaceId", "value": str(workspace_id)},
+    )
+    if isinstance(result, dict) and result.get("error"):
+        return result
+    return {"success": True, "default_workspace_id": workspace_id, "name": match["name"]}
+
 
 @mcp.tool()
 async def list_issues(

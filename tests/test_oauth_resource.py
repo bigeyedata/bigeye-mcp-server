@@ -167,6 +167,106 @@ async def test_api_client_scheme_header(monkeypatch):
         assert seen["auth"] == expect
 
 
+# ---- workspace resolution ----
+from oauth_resource import resolve_default_workspace, workspaces_from_tokeninfo
+
+WS2 = [{"id": 1, "name": "One"}, {"id": 2, "name": "Two"}]
+
+
+def test_resolve_default_workspace_rules():
+    assert resolve_default_workspace(WS2, 2) == 2          # stored default
+    assert resolve_default_workspace(WS2, 99) is None       # stale default, several workspaces
+    assert resolve_default_workspace(WS2, None) is None
+    assert resolve_default_workspace(WS2[:1], None) == 1    # single workspace shortcut
+    assert resolve_default_workspace(WS2[:1], 99) == 1      # stale default, falls to single
+    assert resolve_default_workspace([], 5) is None
+
+
+def test_workspaces_from_tokeninfo_tolerates_junk():
+    info = {"workspaces": [{"id": "3", "name": "C"}, {"name": "no id"}, "x"]}
+    assert workspaces_from_tokeninfo(info) == [{"id": 3, "name": "C"}]
+
+
+def _ws_client(pref, workspaces):
+    async def fetcher(base, token):
+        return {"active": True, "resource": RES, "scope": "bigeye:mcp", "workspaces": workspaces}
+
+    async def default(base, token):
+        return pref
+
+    app = Starlette(routes=[Route("/mcp", echo, methods=["POST"])])
+    app.add_middleware(
+        OAuthResourceMiddleware,
+        instances={"app": "https://app.bigeye.com"},
+        base_url=BASE,
+        fetcher=fetcher,
+        default_fetcher=default,
+    )
+    return TestClient(app)
+
+
+def test_middleware_sets_stored_default_and_workspaces():
+    r = _ws_client(2, WS2).post("/mcp/app", headers={"Authorization": "Bearer t"})
+    assert r.json()["creds"]["workspace_id"] == 2
+    assert r.json()["creds"]["workspaces"] == WS2
+
+
+def test_middleware_no_default_with_multiple_workspaces():
+    r = _ws_client(None, WS2).post("/mcp/app", headers={"Authorization": "Bearer t"})
+    assert r.json()["creds"]["workspace_id"] is None
+
+
+def test_client_message_lists_workspaces_for_bearer():
+    import bigeye_api
+
+    c = bigeye_api.BigeyeAPIClient("https://x", "k", None, per_request=True,
+                                   auth_scheme="bearer", workspaces=WS2)
+    with pytest.raises(ValueError) as e:
+        c._resolve_workspace_id()
+    msg = str(e.value)
+    assert "1: One" in msg and "2: Two" in msg and "switch_workspace" in msg
+
+
+def test_explicit_workspace_wins_and_selects_header():
+    import bigeye_api
+
+    c = bigeye_api.BigeyeAPIClient("https://x", "k", 1, per_request=True,
+                                   auth_scheme="bearer", workspaces=WS2)
+    assert c._resolve_workspace_id(2) == 2
+    assert c.workspace_id == 2
+
+
+@pytest.mark.asyncio
+async def test_every_workspace_tool_accepts_workspace_id_and_override_reaches_client():
+    import server
+
+    tools = {t.name: t for t in await server.mcp.list_tools()}
+    assert "workspace_id" in tools["list_issues"].inputSchema["properties"]
+    assert "workspace_id" in tools["get_issue"].inputSchema["properties"]
+    assert "workspace_id" not in tools["list_workspaces"].inputSchema["properties"]
+    assert "workspace_id" not in tools["get_current_user"].inputSchema["properties"]
+
+    seen = {}
+
+    async def fake_fetch(self, **kw):
+        seen["ws"] = self.workspace_id
+        return {"issues": []}
+
+    import bigeye_api
+    orig = bigeye_api.BigeyeAPIClient.fetch_issues
+    bigeye_api.BigeyeAPIClient.fetch_issues = fake_fetch
+    token = current_credentials.set({"api_key": "t", "workspace_id": 1, "url": "https://x",
+                                     "auth_scheme": "bearer", "workspaces": WS2})
+    try:
+        await server.mcp.call_tool("list_issues", {"workspace_id": 2})
+        assert seen["ws"] == 2
+        await server.mcp.call_tool("list_issues", {})
+        assert seen["ws"] == 1
+    finally:
+        current_credentials.reset(token)
+        bigeye_api.BigeyeAPIClient.fetch_issues = orig
+
+
 def test_bad_instances_env_falls_back(monkeypatch):
     from oauth_resource import load_instances
 
@@ -189,3 +289,118 @@ def test_bad_instances_env_falls_back(monkeypatch):
     # Plain http is fine for loopback, for local development.
     monkeypatch.setenv("BIGEYE_INSTANCES", '{"a": "http://localhost:8080", "b": "http://127.0.0.1:9", "c": "http://[::1]:9", "d": "https://x.example.com:8443"}')
     assert set(load_instances()) == {"a", "b", "c", "d"}
+    monkeypatch.setenv("BIGEYE_INSTANCES", '{"a": "http://localhost:8080", "b": "http://127.0.0.1:9", "c": "http://[::1]:9"}')
+    assert set(load_instances()) == {"a", "b", "c"}
+
+
+@pytest.mark.asyncio
+async def test_stateful_lineage_tools_do_not_offer_workspace_id():
+    import server
+
+    tools = {t.name: t for t in await server.mcp.list_tools()}
+    for name in ("lineage_track_data_access", "lineage_get_tracking_status",
+                 "lineage_commit_agent", "lineage_clear_tracked_assets",
+                 "lineage_cleanup_agent_edges"):
+        assert "workspace_id" not in tools[name].inputSchema["properties"], name
+    # Client-only lineage tools can still target a workspace.
+    assert "workspace_id" in tools["lineage_explore_catalog"].inputSchema["properties"]
+
+
+def test_bare_mcp_tool_form_behaves_like_the_sdk():
+    """Our wrapper must not change how FastMCP treats the bare ``@mcp.tool`` form."""
+    import server
+
+    async def native_probe(x: int) -> int:
+        return x
+
+    async def wrapped_probe(x: int) -> int:
+        return x
+
+    try:
+        server._register_tool(native_probe)
+        native_rejects = False
+    except TypeError:
+        native_rejects = True  # mcp 1.x: "Did you forget to call it? Use @tool()"
+
+    if native_rejects:
+        with pytest.raises(TypeError):
+            server.mcp.tool(wrapped_probe)
+    else:
+        server.mcp.tool(wrapped_probe)
+        tool = server.mcp._tool_manager.get_tool("wrapped_probe")
+        assert "workspace_id" in tool.parameters["properties"]
+        server.mcp._tool_manager._tools.pop("wrapped_probe", None)
+    server.mcp._tool_manager._tools.pop("native_probe", None)
+
+
+@pytest.mark.asyncio
+async def test_nested_tool_call_keeps_the_outer_workspace_override():
+    import server, bigeye_api
+
+    seen = {}
+
+    async def fake_fetch(self, **kw):
+        seen["ws"] = self.workspace_id
+        return {"issues": []}
+
+    orig = bigeye_api.BigeyeAPIClient.fetch_issues
+    bigeye_api.BigeyeAPIClient.fetch_issues = fake_fetch
+    token = current_credentials.set({"api_key": "t", "workspace_id": 1, "url": "https://x",
+                                     "auth_scheme": "bearer", "workspaces": WS2})
+    try:
+        async def outer_tool():
+            # An outer tool calling a wrapped tool directly, with no workspace argument.
+            return await server.list_issues()
+
+        wrapped = server._with_workspace_param(outer_tool)
+        await wrapped(workspace_id=2)
+        assert seen["ws"] == 2          # outer override preserved through the nested call
+        await server.mcp.call_tool("list_issues", {})
+        assert seen["ws"] == 1          # and it does not leak into the next request
+    finally:
+        current_credentials.reset(token)
+        bigeye_api.BigeyeAPIClient.fetch_issues = orig
+
+
+@pytest.mark.asyncio
+async def test_list_workspaces_propagates_api_key_auth_errors(monkeypatch):
+    import server, bigeye_api
+
+    async def failing(self):
+        return {"error": True, "status_code": 503, "message": ""}
+
+    monkeypatch.setattr(bigeye_api.BigeyeAPIClient, "fetch_current_user", failing)
+    token = current_credentials.set({"api_key": "k", "workspace_id": 1, "url": "https://x"})
+    try:
+        result = await server.list_workspaces()
+        assert result.get("error") is True
+        assert "workspaces" not in result
+    finally:
+        current_credentials.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_oauth_user_without_default_gets_workspace_message_for_every_wrapped_tool(monkeypatch):
+    """Tools whose client methods never resolve a workspace must not send a headerless request."""
+    import server, bigeye_api
+
+    calls = []
+
+    async def spy(self, *a, **k):
+        calls.append(a)
+        return {}
+
+    monkeypatch.setattr(bigeye_api.BigeyeAPIClient, "make_request", spy)
+    token = current_credentials.set({"api_key": "t", "workspace_id": None, "url": "https://x",
+                                     "auth_scheme": "bearer", "workspaces": WS2})
+    try:
+        for name, args in (("list_dimensions", {}), ("get_lineage_graph", {"node_id": 1}),
+                           ("list_issues", {})):
+            out = await server.mcp.call_tool(name, args)
+            assert "No workspace selected" in str(out) and "2: Two" in str(out), name
+        assert calls == []
+        # An explicit workspace_id still goes through.
+        await server.mcp.call_tool("list_dimensions", {"workspace_id": 2})
+        assert calls
+    finally:
+        current_credentials.reset(token)

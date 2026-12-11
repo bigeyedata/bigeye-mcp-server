@@ -13,10 +13,21 @@ from telemetry import SERVER_VERSION, trace_propagation_headers
 
 DEBUG = os.environ.get("BIGEYE_DEBUG", "").lower() in ("true", "1", "yes")
 
+def no_workspace_message(workspaces: Optional[List[Dict[str, Any]]]) -> str:
+    """Tell the model how to pick a workspace when an OAuth user has none selected."""
+    listing = "; ".join(f"{w['id']}: {w['name']}" for w in workspaces or [])
+    return (
+        "No workspace selected. Your workspaces: "
+        + (listing or "none")
+        + ". Ask the user which one to use, then pass workspace_id to the tool "
+        "or call switch_workspace to set a default."
+    )
+
+
 class BigeyeAPIClient:
     """Client for interacting with the Bigeye API."""
     
-    def __init__(self, api_url: str = "https://staging.bigeye.com", api_key: Optional[str] = None, workspace_id: Optional[int] = None, per_request: bool = False, auth_scheme: str = "apikey"):
+    def __init__(self, api_url: str = "https://staging.bigeye.com", api_key: Optional[str] = None, workspace_id: Optional[int] = None, per_request: bool = False, auth_scheme: str = "apikey", workspaces: Optional[List[Dict[str, Any]]] = None):
         """Initialize the Bigeye API client.
 
         Args:
@@ -33,12 +44,15 @@ class BigeyeAPIClient:
         self.per_request = per_request
         # "apikey" for Bigeye PATs, "bearer" for OAuth access tokens
         self.auth_scheme = auth_scheme
+        self.workspaces = workspaces or []
 
     def _resolve_workspace_id(self, workspace_id: Optional[int] = None) -> int:
         """Resolve the workspace ID for a request: an explicit argument wins,
         otherwise fall back to the client's workspace (per-request header or env).
         Raises a transport-specific error if neither is set."""
         ws = workspace_id if workspace_id is not None else self.workspace_id
+        if not ws and self.auth_scheme == "bearer":
+            raise ValueError(no_workspace_message(self.workspaces))
         if not ws:
             hint = (
                 "Send a valid integer in the x-bigeye-workspace-id request header."
@@ -46,6 +60,10 @@ class BigeyeAPIClient:
                 else "Set the BIGEYE_WORKSPACE_ID environment variable."
             )
             raise ValueError(f"Workspace ID not configured. {hint}")
+        # An explicit per-call workspace also selects the x-bigeye-workspace-id header.
+        # Safe to mutate: per-request clients are built fresh for every request.
+        if self.per_request and workspace_id is not None:
+            self.workspace_id = int(ws)
         return int(ws)
 
     async def make_request(
