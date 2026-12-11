@@ -289,3 +289,45 @@ def test_bad_instances_env_falls_back(monkeypatch):
     # Plain http is fine for loopback, for local development.
     monkeypatch.setenv("BIGEYE_INSTANCES", '{"a": "http://localhost:8080", "b": "http://127.0.0.1:9", "c": "http://[::1]:9", "d": "https://x.example.com:8443"}')
     assert set(load_instances()) == {"a", "b", "c", "d"}
+    monkeypatch.setenv("BIGEYE_INSTANCES", '{"a": "http://localhost:8080", "b": "http://127.0.0.1:9", "c": "http://[::1]:9"}')
+    assert set(load_instances()) == {"a", "b", "c"}
+
+
+@pytest.mark.asyncio
+async def test_stateful_lineage_tools_do_not_offer_workspace_id():
+    import server
+
+    tools = {t.name: t for t in await server.mcp.list_tools()}
+    for name in ("lineage_track_data_access", "lineage_get_tracking_status",
+                 "lineage_commit_agent", "lineage_clear_tracked_assets",
+                 "lineage_cleanup_agent_edges"):
+        assert "workspace_id" not in tools[name].inputSchema["properties"], name
+    # Client-only lineage tools can still target a workspace.
+    assert "workspace_id" in tools["lineage_explore_catalog"].inputSchema["properties"]
+
+
+def test_bare_mcp_tool_form_behaves_like_the_sdk():
+    """Our wrapper must not change how FastMCP treats the bare ``@mcp.tool`` form."""
+    import server
+
+    async def native_probe(x: int) -> int:
+        return x
+
+    async def wrapped_probe(x: int) -> int:
+        return x
+
+    try:
+        server._register_tool(native_probe)
+        native_rejects = False
+    except TypeError:
+        native_rejects = True  # mcp 1.x: "Did you forget to call it? Use @tool()"
+
+    if native_rejects:
+        with pytest.raises(TypeError):
+            server.mcp.tool(wrapped_probe)
+    else:
+        server.mcp.tool(wrapped_probe)
+        tool = server.mcp._tool_manager.get_tool("wrapped_probe")
+        assert "workspace_id" in tool.parameters["properties"]
+        server.mcp._tool_manager._tools.pop("wrapped_probe", None)
+    server.mcp._tool_manager._tools.pop("native_probe", None)
