@@ -163,3 +163,16 @@ def test_middleware_puts_tokeninfo_sub_in_request_credentials():
     del info["sub"]
     r = client(info).post("/mcp/app", headers={"Authorization": "Bearer tok"})
     assert "user_id" not in r.json()["creds"]
+
+
+def test_oauth_without_user_id_never_shares_with_an_equal_apikey():
+    """The no-`sub` fallback must use the oauth namespace, not the apikey one."""
+    server._request_lineage_trackers.clear()
+    apikey_tracker = _tracker_for("same-string")
+    apikey_tracker.track_asset_access(["DB.S.ORDERS"])
+    bearer_tracker = _oauth_tracker(None, "same-string")
+    assert bearer_tracker is not apikey_tracker
+    assert bearer_tracker.get_tracked_assets()["total_tables"] == 0
+    # and neither side evicts or merges the other
+    assert _tracker_for("same-string") is apikey_tracker
+    assert _oauth_tracker(None, "same-string") is bearer_tracker

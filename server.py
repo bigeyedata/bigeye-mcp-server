@@ -553,7 +553,11 @@ def get_lineage_tracker() -> Optional[AgentLineageTracker]:
         # the token) or one user would get a new tracker, and lose pending assets, per token.
         identity = f"oauth\0{url}\0{user_id}\0{workspace_id}"
     else:
-        identity = f"apikey\0{url}\0{workspace_id}\0{creds.get('api_key')}"
+        # No stable user id: key on the credential itself, but in a namespace chosen by the
+        # scheme, so a bearer token can never share a tracker with an API key (or vice versa),
+        # even if the two strings happened to be equal.
+        scheme = "oauth" if creds.get("auth_scheme") == "bearer" else "apikey"
+        identity = f"{scheme}\0{url}\0{workspace_id}\0{creds.get('api_key')}"
     key = hashlib.sha256(identity.encode()).hexdigest()
     client = get_api_client()
     tracker = _request_lineage_trackers.get(key)
