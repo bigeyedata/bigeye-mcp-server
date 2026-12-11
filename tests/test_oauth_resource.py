@@ -331,3 +331,49 @@ def test_bare_mcp_tool_form_behaves_like_the_sdk():
         assert "workspace_id" in tool.parameters["properties"]
         server.mcp._tool_manager._tools.pop("wrapped_probe", None)
     server.mcp._tool_manager._tools.pop("native_probe", None)
+
+
+@pytest.mark.asyncio
+async def test_nested_tool_call_keeps_the_outer_workspace_override():
+    import server, bigeye_api
+
+    seen = {}
+
+    async def fake_fetch(self, **kw):
+        seen["ws"] = self.workspace_id
+        return {"issues": []}
+
+    orig = bigeye_api.BigeyeAPIClient.fetch_issues
+    bigeye_api.BigeyeAPIClient.fetch_issues = fake_fetch
+    token = current_credentials.set({"api_key": "t", "workspace_id": 1, "url": "https://x",
+                                     "auth_scheme": "bearer", "workspaces": WS2})
+    try:
+        async def outer_tool():
+            # An outer tool calling a wrapped tool directly, with no workspace argument.
+            return await server.list_issues()
+
+        wrapped = server._with_workspace_param(outer_tool)
+        await wrapped(workspace_id=2)
+        assert seen["ws"] == 2          # outer override preserved through the nested call
+        await server.mcp.call_tool("list_issues", {})
+        assert seen["ws"] == 1          # and it does not leak into the next request
+    finally:
+        current_credentials.reset(token)
+        bigeye_api.BigeyeAPIClient.fetch_issues = orig
+
+
+@pytest.mark.asyncio
+async def test_list_workspaces_propagates_api_key_auth_errors(monkeypatch):
+    import server, bigeye_api
+
+    async def failing(self):
+        return {"error": True, "status_code": 503, "message": ""}
+
+    monkeypatch.setattr(bigeye_api.BigeyeAPIClient, "fetch_current_user", failing)
+    token = current_credentials.set({"api_key": "k", "workspace_id": 1, "url": "https://x"})
+    try:
+        result = await server.list_workspaces()
+        assert result.get("error") is True
+        assert "workspaces" not in result
+    finally:
+        current_credentials.reset(token)

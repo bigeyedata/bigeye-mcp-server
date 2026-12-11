@@ -350,6 +350,9 @@ def _with_workspace_param(fn):
 
     @functools.wraps(fn)
     async def wrapper(*args, workspace_id: Optional[int] = None, **kwargs):
+        if workspace_id is None:
+            # Not overridden here: keep any override from an outer tool that called us.
+            return await fn(*args, **kwargs)
         token = _workspace_override.set(workspace_id)
         try:
             return await fn(*args, **kwargs)
@@ -963,6 +966,8 @@ async def list_workspaces() -> Dict[str, Any]:
     client = get_api_client()
     if client.auth_scheme != "bearer":
         user = await client.fetch_current_user()
+        if user.get("error"):
+            return user
         return {"workspaces": user.get("workspaces"), "current_workspace_id": client.workspace_id}
     return {"workspaces": client.workspaces, "current_workspace_id": client.workspace_id or None}
 
