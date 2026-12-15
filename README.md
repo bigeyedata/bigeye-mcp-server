@@ -355,6 +355,7 @@ With `MCP_TRANSPORT=streamable-http`, the server is also an OAuth 2.1 resource s
 - `GET /.well-known/oauth-protected-resource/mcp/<instance>` serves the protected resource metadata.
 - Missing/invalid token → `401` with `WWW-Authenticate: Bearer scope="bigeye:mcp offline_access", resource_metadata="…"`; valid token without `bigeye:mcp` → `403 insufficient_scope`; `tokeninfo` unreachable/5xx → `503`.
 - Bearer tokens are validated against `<instance>/api/v1/oauth2/tokeninfo` (cached ~60s by token hash) and sent only to that instance.
+- Tokens that are not 43 base64url characters are rejected with `401` without calling `tokeninfo`, and rejected tokens are remembered for 30s (by token hash), so repeated bad tokens cost one lookup. A `tokeninfo` outage (`503`) is never cached.
 
 ### Workspaces over OAuth
 
