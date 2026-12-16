@@ -157,11 +157,11 @@ def test_middleware_puts_tokeninfo_sub_in_request_credentials():
         return TestClient(app, follow_redirects=False)
 
     info = {"active": True, "resource": f"{base}/mcp/app", "scope": "bigeye:mcp", "sub": "42"}
-    r = client(info).post("/mcp/app", headers={"Authorization": "Bearer tok"})
+    r = client(info).post("/mcp/app", headers={"Authorization": "Bearer " + "t" * 43})
     assert r.json()["creds"]["user_id"] == "42"
 
     del info["sub"]
-    r = client(info).post("/mcp/app", headers={"Authorization": "Bearer tok"})
+    r = client(info).post("/mcp/app", headers={"Authorization": "Bearer " + "t" * 43})
     assert "user_id" not in r.json()["creds"]
 
 

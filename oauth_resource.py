@@ -31,9 +31,13 @@ MCP_SCOPE = "bigeye:mcp"
 CHALLENGE_SCOPE = "bigeye:mcp offline_access"
 TOKENINFO_PATH = "/api/v1/oauth2/tokeninfo"
 CACHE_TTL_SECONDS = 60
+# Rejections are remembered briefly so repeated bad tokens don't each cost a tokeninfo call.
+NEGATIVE_CACHE_TTL_SECONDS = 30
 CACHE_MAX_ENTRIES = 1024
 TOKENINFO_TIMEOUT_SECONDS = 10.0
 
+# Must stay in step with OAuth2BearerTokenService.TOKEN in datawatch.
+_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{43}")
 _MCP_PATH_RE = re.compile(r"^/mcp/(?P<instance>[A-Za-z0-9_-]+)/?$")
 _METADATA_PREFIX = "/.well-known/oauth-protected-resource"
 _METADATA_PATH_RE = re.compile(
@@ -111,8 +115,13 @@ class TokenInfoCache:
             return None
         return info
 
-    def put(self, key: str, info: dict) -> None:
-        self._items[key] = (time.monotonic() + self._ttl, info)
+    def put(self, key: str, info: dict, ttl: Optional[float] = None) -> None:
+        """Store ``info``; ``ttl`` overrides the cache default (used for rejections).
+
+        Rejections share ``max_entries`` with valid results, so a flood of bad tokens can
+        evict valid entries. That only costs those users an extra tokeninfo lookup.
+        """
+        self._items[key] = (time.monotonic() + (self._ttl if ttl is None else ttl), info)
         self._items.move_to_end(key)
         while len(self._items) > self._max:
             self._items.popitem(last=False)
@@ -193,6 +202,10 @@ def _scopes(info: dict) -> set:
     return set()
 
 
+# Cached in place of a tokeninfo result for a rejected token. Holds no token data.
+_REJECTED = {"active": False}
+
+
 class OAuthResourceMiddleware:
     def __init__(self, app, instances=None, base_url=None, cache=None, fetcher=None, default_fetcher=None):
         self.app = app
@@ -219,6 +232,12 @@ class OAuthResourceMiddleware:
     async def _respond(self, scope, receive, send, status, message, headers=None):
         await JSONResponse({"error": message}, status_code=status, headers=headers)(
             scope, receive, send
+        )
+
+    async def _invalid_token(self, instance, scope, receive, send):
+        await self._respond(
+            scope, receive, send, 401, "invalid token",
+            {"WWW-Authenticate": self._challenge(instance, "invalid_token")},
         )
 
     async def __call__(self, scope, receive, send):
@@ -272,12 +291,18 @@ class OAuthResourceMiddleware:
             )
             return
 
+        # A token of the wrong shape can't be valid; skip the cache and datawatch entirely.
+        if not _TOKEN_RE.fullmatch(token):
+            await self._invalid_token(instance, scope, receive, send)
+            return
+
         key = self.cache.key(instance, token)
         info = self.cache.get(key)
         if info is None:
             try:
                 info = await self.fetcher(base, token)
             except TokenInfoUnavailable:
+                # A server problem, not a verdict on the token: don't cache, retry next time.
                 await self._respond(
                     scope, receive, send, 503, "authorization service unavailable"
                 )
@@ -287,12 +312,14 @@ class OAuthResourceMiddleware:
                 or info.get("active") is not True
                 or info.get("resource") != self.resource_url(instance)
             ):
-                await self._respond(
-                    scope, receive, send, 401, "invalid token",
-                    {"WWW-Authenticate": self._challenge(instance, "invalid_token")},
-                )
+                self.cache.put(key, _REJECTED, ttl=NEGATIVE_CACHE_TTL_SECONDS)
+                await self._invalid_token(instance, scope, receive, send)
                 return
             self.cache.put(key, info)
+        elif info.get("active") is not True:
+            # Cached rejection.
+            await self._invalid_token(instance, scope, receive, send)
+            return
 
         if MCP_SCOPE not in _scopes(info):
             await self._respond(

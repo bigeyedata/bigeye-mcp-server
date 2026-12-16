@@ -15,6 +15,8 @@ from request_credentials import current_credentials
 BASE = "https://mcpgateway.bigeye.com"
 RES = f"{BASE}/mcp/app"
 META = f"{BASE}/.well-known/oauth-protected-resource/mcp/app"
+TOK = "t" * 43  # datawatch access tokens are 43 base64url characters
+AUTH = {"Authorization": f"Bearer {TOK}"}
 
 
 async def echo(request):
@@ -71,18 +73,18 @@ def test_unknown_instance_404():
 
 def test_valid_token_rewrites_path_and_sets_bearer_creds():
     f = good()
-    r = make_client(f).post("/mcp/app", headers={"Authorization": "Bearer tok"})
+    r = make_client(f).post("/mcp/app", headers=AUTH)
     assert r.status_code == 200
     body = r.json()
     assert body["path"] == "/mcp"
-    assert body["creds"]["api_key"] == "tok"
+    assert body["creds"]["api_key"] == TOK
     assert body["creds"]["auth_scheme"] == "bearer"
     assert body["creds"]["url"] == "https://app.bigeye.com"
-    assert f.calls == [("https://app.bigeye.com", "tok")]
+    assert f.calls == [("https://app.bigeye.com", TOK)]
 
 
 def test_trailing_slash_also_routes_without_redirect():
-    r = make_client(good()).post("/mcp/app/", headers={"Authorization": "Bearer tok"})
+    r = make_client(good()).post("/mcp/app/", headers=AUTH)
     assert r.status_code == 200 and r.json()["path"] == "/mcp"
 
 
@@ -91,20 +93,20 @@ def test_inactive_wrong_audience_and_rejected_tokens_401():
         {"active": False, "resource": RES, "scope": "bigeye:mcp"},
         {"active": True, "resource": f"{BASE}/mcp/staging", "scope": "bigeye:mcp"},
     ):
-        r = make_client(good(info)).post("/mcp/app", headers={"Authorization": "Bearer t"})
+        r = make_client(good(info)).post("/mcp/app", headers=AUTH)
         assert r.status_code == 401
         assert 'error="invalid_token"' in r.headers["www-authenticate"]
 
     async def rejects(base, token):
         return None
 
-    r = make_client(rejects).post("/mcp/app", headers={"Authorization": "Bearer t"})
+    r = make_client(rejects).post("/mcp/app", headers=AUTH)
     assert r.status_code == 401
 
 
 def test_missing_scope_is_403_insufficient_scope():
     f = good({"active": True, "resource": RES, "scope": "other"})
-    r = make_client(f).post("/mcp/app", headers={"Authorization": "Bearer t"})
+    r = make_client(f).post("/mcp/app", headers=AUTH)
     assert r.status_code == 403
     h = r.headers["www-authenticate"]
     assert 'error="insufficient_scope"' in h and 'scope="bigeye:mcp offline_access"' in h
@@ -115,7 +117,7 @@ def test_tokeninfo_outage_is_503_not_401():
     async def down(base, token):
         raise TokenInfoUnavailable()
 
-    r = make_client(down).post("/mcp/app", headers={"Authorization": "Bearer t"})
+    r = make_client(down).post("/mcp/app", headers=AUTH)
     assert r.status_code == 503
     assert "www-authenticate" not in r.headers
 
@@ -124,10 +126,135 @@ def test_result_cached_and_token_not_stored():
     f = good()
     cache = TokenInfoCache()
     c = make_client(f, cache)
+    secret = "S" * 43
     for _ in range(3):
-        assert c.post("/mcp/app", headers={"Authorization": "Bearer secret"}).status_code == 200
+        assert c.post("/mcp/app", headers={"Authorization": f"Bearer {secret}"}).status_code == 200
     assert len(f.calls) == 1
-    assert "secret" not in repr(cache._items)
+    assert secret not in repr(cache._items)
+
+
+@pytest.mark.parametrize("token", [
+    "a" * 42,            # too short
+    "a" * 44,            # too long
+    "a" * 42 + "=",      # outside the base64url alphabet
+    "a" * 42 + "+",
+    "a" * 42 + "é",
+    "a" * 21 + "." + "a" * 21,
+])
+def test_malformed_token_401_without_calling_fetcher(token):
+    f = good()
+    cache = TokenInfoCache()
+    # Bytes, so a non-ASCII value reaches the server as latin-1, as it would on the wire.
+    r = make_client(f, cache).post(
+        "/mcp/app", headers={"Authorization": f"Bearer {token}".encode("latin-1")}
+    )
+    assert r.status_code == 401
+    assert 'error="invalid_token"' in r.headers["www-authenticate"]
+    assert f.calls == []
+    assert cache._items == {}  # malformed tokens are not cached either
+
+
+def test_all_base64url_characters_are_accepted():
+    f = good()
+    token = ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")[:43]
+    r = make_client(f).post("/mcp/app", headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 200 and f.calls == [("https://app.bigeye.com", token)]
+
+
+def test_rejected_token_cached_one_fetch_two_401s():
+    f = good({"active": False})
+    cache = TokenInfoCache()
+    c = make_client(f, cache)
+    for _ in range(2):
+        r = c.post("/mcp/app", headers=AUTH)
+        assert r.status_code == 401
+        assert 'error="invalid_token"' in r.headers["www-authenticate"]
+    assert len(f.calls) == 1
+    assert TOK not in repr(cache._items)
+
+
+def test_unknown_token_none_from_fetcher_is_cached():
+    calls = []
+
+    async def rejects(base, token):
+        calls.append(token)
+        return None
+
+    c = make_client(rejects)
+    assert c.post("/mcp/app", headers=AUTH).status_code == 401
+    assert c.post("/mcp/app", headers=AUTH).status_code == 401
+    assert len(calls) == 1
+
+
+def test_wrong_audience_is_cached_as_rejection():
+    f = good({"active": True, "resource": f"{BASE}/mcp/staging", "scope": "bigeye:mcp"})
+    c = make_client(f)
+    assert c.post("/mcp/app", headers=AUTH).status_code == 401
+    assert c.post("/mcp/app", headers=AUTH).status_code == 401
+    assert len(f.calls) == 1
+
+
+def test_unavailable_is_503_and_not_cached():
+    calls = []
+
+    async def down(base, token):
+        calls.append(token)
+        raise TokenInfoUnavailable()
+
+    cache = TokenInfoCache()
+    c = make_client(down, cache)
+    assert c.post("/mcp/app", headers=AUTH).status_code == 503
+    assert c.post("/mcp/app", headers=AUTH).status_code == 503
+    assert len(calls) == 2
+    assert cache._items == {}
+
+
+def test_rejection_expires_after_30s_and_valid_token_then_accepted(monkeypatch):
+    import oauth_resource
+
+    now = [1000.0]
+    monkeypatch.setattr(oauth_resource.time, "monotonic", lambda: now[0])
+    state = {"info": {"active": False}}
+    calls = []
+
+    async def fetcher(base, token):
+        calls.append(token)
+        return state["info"]
+
+    c = make_client(fetcher)
+    assert c.post("/mcp/app", headers=AUTH).status_code == 401
+    now[0] += oauth_resource.NEGATIVE_CACHE_TTL_SECONDS - 1
+    assert c.post("/mcp/app", headers=AUTH).status_code == 401
+    assert len(calls) == 1                      # still inside the rejection window
+    now[0] += 2
+    state["info"] = {"active": True, "resource": RES, "scope": "bigeye:mcp"}
+    assert c.post("/mcp/app", headers=AUTH).status_code == 200
+    assert len(calls) == 2                      # window passed: asked datawatch again
+
+
+def test_valid_result_still_cached_for_60s(monkeypatch):
+    import oauth_resource
+
+    now = [1000.0]
+    monkeypatch.setattr(oauth_resource.time, "monotonic", lambda: now[0])
+    f = good()
+    c = make_client(f)
+    assert c.post("/mcp/app", headers=AUTH).status_code == 200
+    now[0] += 59
+    assert c.post("/mcp/app", headers=AUTH).status_code == 200
+    assert len(f.calls) == 1
+    now[0] += 2
+    assert c.post("/mcp/app", headers=AUTH).status_code == 200
+    assert len(f.calls) == 2
+
+
+def test_rejections_share_max_entries_with_valid_results():
+    cache = TokenInfoCache(max_entries=2)
+    f = good({"active": False})
+    c = make_client(f, cache)
+    for i in range(5):
+        c.post("/mcp/app", headers={"Authorization": f"Bearer {str(i) * 43}"})
+    assert len(cache._items) == 2
 
 
 def test_token_in_query_string_ignored():
@@ -206,13 +333,13 @@ def _ws_client(pref, workspaces):
 
 
 def test_middleware_sets_stored_default_and_workspaces():
-    r = _ws_client(2, WS2).post("/mcp/app", headers={"Authorization": "Bearer t"})
+    r = _ws_client(2, WS2).post("/mcp/app", headers=AUTH)
     assert r.json()["creds"]["workspace_id"] == 2
     assert r.json()["creds"]["workspaces"] == WS2
 
 
 def test_middleware_no_default_with_multiple_workspaces():
-    r = _ws_client(None, WS2).post("/mcp/app", headers={"Authorization": "Bearer t"})
+    r = _ws_client(None, WS2).post("/mcp/app", headers=AUTH)
     assert r.json()["creds"]["workspace_id"] is None
 
 
