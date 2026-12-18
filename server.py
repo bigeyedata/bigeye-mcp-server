@@ -4019,12 +4019,21 @@ async def create_metric(
     }
 
 
-def _metric_api_error(result: Any) -> Optional[Dict[str, Any]]:
-    """The tool response for an error dict from make_request, or None if the call succeeded."""
+def _metric_api_error(result: Any, saving: bool = False) -> Optional[Dict[str, Any]]:
+    """The tool response for an error dict from make_request, or None if the call succeeded.
+
+    saving: the request changes metrics, so a timeout does not mean nothing changed.
+    """
     if isinstance(result, dict) and result.get("error"):
-        return {
+        response = {
             "error": f"API error (status {result.get('status_code', 'unknown')}): {result.get('message', 'Unknown error')}",
         }
+        if saving and "timed out" in str(result.get("message", "")):
+            response["hint"] = (
+                "Bigeye may still apply this change after the timeout. Check the metric's "
+                "current configuration before retrying, so the change is not made twice."
+            )
+        return response
     return None
 
 
@@ -4157,7 +4166,7 @@ async def update_metric(
         result = await client.update_metric(config)
     except Exception as e:
         return {"error": f"Error updating metric {metric_id}: {str(e)}"}
-    api_error = _metric_api_error(result)
+    api_error = _metric_api_error(result, saving=True)
     if api_error:
         return api_error
 
@@ -4259,7 +4268,7 @@ async def bulk_update_metrics(
         result = await client.bulk_update_metrics(metric_ids, changes)
     except Exception as e:
         return {"error": f"Error updating metrics: {str(e)}"}
-    api_error = _metric_api_error(result)
+    api_error = _metric_api_error(result, saving=True)
     if api_error:
         return api_error
 

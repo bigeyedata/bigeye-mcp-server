@@ -300,3 +300,15 @@ async def test_bulk_update_rejects_bad_arguments_without_calling_the_api(api, kw
     result = await server.bulk_update_metrics(**kwargs)
     assert expected in result["error"]
     assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_update_timeout_warns_that_the_change_may_still_apply(api):
+    route, _ = api
+    route("GET", "/api/v1/metrics/42", METRIC)
+    route("POST", "/api/v1/metrics", {"error": True, "message": "Request timed out after 300.0 seconds"})
+
+    result = await server.update_metric(metric_id=42, filters=["x > 1"])
+
+    assert "timed out" in result["error"]
+    assert "may still apply" in result["hint"]

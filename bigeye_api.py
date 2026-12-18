@@ -1917,6 +1917,10 @@ class BigeyeAPIClient:
         """Fetch a metric's full configuration via GET /api/v1/metrics/{id}."""
         return await self.make_request(f"/api/v1/metrics/{metric_id}", method="GET")
 
+    # Saving a changed metric runs its query on the source to validate it, which can
+    # take minutes when the source's compute has to start.
+    METRIC_SAVE_TIMEOUT_SECONDS = 300.0
+
     async def update_metric(self, metric_configuration: Dict[str, Any]) -> Dict[str, Any]:
         """Save an existing metric via POST /api/v1/metrics with its id set.
 
@@ -1930,6 +1934,7 @@ class BigeyeAPIClient:
             "/api/v1/metrics",
             method="POST",
             json_data=metric_configuration,
+            timeout=self.METRIC_SAVE_TIMEOUT_SECONDS,
         )
 
     async def bulk_update_metrics(
@@ -1947,6 +1952,7 @@ class BigeyeAPIClient:
             "/api/v1/metrics/batch",
             method="PUT",
             json_data={"metricIds": metric_ids, "metricConfiguration": configuration},
+            timeout=self.METRIC_SAVE_TIMEOUT_SECONDS,
         )
 
     async def delete_metric(self, metric_id: int) -> Dict[str, Any]:
