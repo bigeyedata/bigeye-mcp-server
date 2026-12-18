@@ -1913,6 +1913,56 @@ class BigeyeAPIClient:
             json_data=payload,
         )
 
+    async def get_metric(self, metric_id: int) -> Dict[str, Any]:
+        """Fetch a metric's full configuration via GET /api/v1/metrics/{id}."""
+        return await self.make_request(f"/api/v1/metrics/{metric_id}", method="GET")
+
+    # Saving a changed metric runs its query on the source to validate it, which can
+    # take minutes when the source's compute has to start.
+    METRIC_SAVE_TIMEOUT_SECONDS = 300.0
+
+    async def update_metric(self, metric_configuration: Dict[str, Any]) -> Dict[str, Any]:
+        """Save an existing metric via POST /api/v1/metrics with its id set.
+
+        A positive id makes the endpoint an edit that replaces the stored
+        configuration with the body, so send the full configuration from
+        get_metric with the changes applied, not a partial patch.
+        """
+        if not metric_configuration.get("id"):
+            raise ValueError("metric_configuration must carry the id of the metric to update")
+        return await self.make_request(
+            "/api/v1/metrics",
+            method="POST",
+            json_data=metric_configuration,
+            timeout=self.METRIC_SAVE_TIMEOUT_SECONDS,
+        )
+
+    async def bulk_update_metrics(
+        self, metric_ids: List[int], changes: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Apply the same changes to several metrics via PUT /api/v1/metrics/batch.
+
+        Unlike the single-metric update this is a patch: the endpoint applies only
+        the fields set in metricConfiguration and treats empty lists and strings as
+        "leave unchanged".
+        """
+        # metricType is a required proto2 field; the batch edit ignores its value.
+        configuration = {"metricType": {}, **changes}
+        return await self.make_request(
+            "/api/v1/metrics/batch",
+            method="PUT",
+            json_data={"metricIds": metric_ids, "metricConfiguration": configuration},
+            timeout=self.METRIC_SAVE_TIMEOUT_SECONDS,
+        )
+
+    async def delete_metric(self, metric_id: int) -> Dict[str, Any]:
+        """Delete a metric via DELETE /api/v1/metrics/{id}.
+
+        Returns 204 even for an id that does not exist. Autometrics are moved to
+        the rejected state rather than deleted.
+        """
+        return await self.make_request(f"/api/v1/metrics/{metric_id}", method="DELETE")
+
     async def list_tags(
         self,
         search: Optional[str] = None,

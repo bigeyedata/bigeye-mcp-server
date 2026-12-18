@@ -127,6 +127,36 @@ _LOOKBACK_INTERVAL_TYPE_MAP = {
     "DAYS_TIME_INTERVAL_TYPE": "DAYS_TIME_INTERVAL_TYPE",
 }
 
+
+def _normalize_lookback(
+    lookback_type: Optional[str], lookback_interval_type: Optional[str]
+) -> tuple:
+    """Map lookback aliases to API enum values.
+
+    Returns (lookback_type, lookback_interval_type, error), where error is a tool
+    response to return as-is when either value is invalid.
+    """
+    if lookback_type:
+        lt_upper = lookback_type.upper()
+        if lt_upper not in _LOOKBACK_TYPE_MAP:
+            return None, None, {
+                "error": f"Invalid lookback_type: {lookback_type}",
+                "valid_values": sorted(set(_LOOKBACK_TYPE_MAP.values())),
+                "hint": "Use DATA_TIME, CLOCK_TIME, or METRIC_TIME",
+            }
+        lookback_type = _LOOKBACK_TYPE_MAP[lt_upper]
+    if lookback_interval_type:
+        lit_upper = lookback_interval_type.upper()
+        if lit_upper not in _LOOKBACK_INTERVAL_TYPE_MAP:
+            return None, None, {
+                "error": f"Invalid lookback_interval_type: {lookback_interval_type}",
+                "valid_values": sorted(set(_LOOKBACK_INTERVAL_TYPE_MAP.values())),
+                "hint": "Only DAYS (DAYS_TIME_INTERVAL_TYPE) is supported for metric lookback",
+            }
+        lookback_interval_type = _LOOKBACK_INTERVAL_TYPE_MAP[lit_upper]
+    return lookback_type, lookback_interval_type, None
+
+
 # Valid taggable entity types — maps user-friendly names to API enum values
 _TAGGABLE_ENTITY_TYPE_MAP = {
     "SOURCE": "TAGGABLE_ENTITY_TYPE_SOURCE",
@@ -3829,27 +3859,11 @@ async def create_metric(
             "hint": "Use one of the known metric types listed above",
         }
 
-    # Validate and map lookback_type enum
-    if lookback_type:
-        lt_upper = lookback_type.upper()
-        if lt_upper not in _LOOKBACK_TYPE_MAP:
-            return {
-                "error": f"Invalid lookback_type: {lookback_type}",
-                "valid_values": sorted(set(_LOOKBACK_TYPE_MAP.values())),
-                "hint": "Use DATA_TIME, CLOCK_TIME, or METRIC_TIME",
-            }
-        lookback_type = _LOOKBACK_TYPE_MAP[lt_upper]
-
-    # Validate and map lookback_interval_type enum
-    if lookback_interval_type:
-        lit_upper = lookback_interval_type.upper()
-        if lit_upper not in _LOOKBACK_INTERVAL_TYPE_MAP:
-            return {
-                "error": f"Invalid lookback_interval_type: {lookback_interval_type}",
-                "valid_values": sorted(set(_LOOKBACK_INTERVAL_TYPE_MAP.values())),
-                "hint": "Only DAYS (DAYS_TIME_INTERVAL_TYPE) is supported for metric lookback",
-            }
-        lookback_interval_type = _LOOKBACK_INTERVAL_TYPE_MAP[lit_upper]
+    lookback_type, lookback_interval_type, lookback_error = _normalize_lookback(
+        lookback_type, lookback_interval_type
+    )
+    if lookback_error:
+        return lookback_error
 
     # 3. Determine if metric is table-level or column-level
     try:
@@ -4003,6 +4017,355 @@ async def create_metric(
         "metric_id": metric_id,
         "metric": result,
     }
+
+
+def _metric_api_error(result: Any, saving: bool = False) -> Optional[Dict[str, Any]]:
+    """The tool response for an error dict from make_request, or None if the call succeeded.
+
+    saving: the request changes metrics, so a timeout does not mean nothing changed.
+    """
+    if isinstance(result, dict) and result.get("error"):
+        response = {
+            "error": f"API error (status {result.get('status_code', 'unknown')}): {result.get('message', 'Unknown error')}",
+        }
+        if saving and "timed out" in str(result.get("message", "")):
+            response["hint"] = (
+                "Bigeye may still apply this change after the timeout. Check the metric's "
+                "current configuration before retrying, so the change is not made twice."
+            )
+        return response
+    return None
+
+
+def _metric_change_error(
+    schedule_frequency_hours: Optional[int],
+    named_schedule_id: Optional[int],
+    lookback_interval_value: Optional[int],
+) -> Optional[Dict[str, Any]]:
+    """The tool response for invalid schedule or lookback arguments, or None if they are valid."""
+    if schedule_frequency_hours is not None and named_schedule_id is not None:
+        return {"error": "Provide schedule_frequency_hours or named_schedule_id, not both"}
+    if schedule_frequency_hours is not None and schedule_frequency_hours < 1:
+        return {"error": f"schedule_frequency_hours must be at least 1, got {schedule_frequency_hours}"}
+    if lookback_interval_value is not None and lookback_interval_value < 1:
+        return {"error": f"lookback_interval_value must be at least 1, got {lookback_interval_value}"}
+    return None
+
+
+def _hours_interval(hours: int) -> Dict[str, Any]:
+    return {"intervalType": "HOURS_TIME_INTERVAL_TYPE", "intervalValue": hours}
+
+
+@mcp.tool()
+async def update_metric(
+    metric_id: int,
+    name: Optional[str] = None,
+    description: Optional[str] = None,
+    lookback_type: Optional[str] = None,
+    lookback_interval_type: Optional[str] = None,
+    lookback_interval_value: Optional[int] = None,
+    filters: Optional[List[str]] = None,
+    group_bys: Optional[List[str]] = None,
+    schedule_frequency_hours: Optional[int] = None,
+    named_schedule_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Update an existing metric (monitor). Only the fields you pass change; everything else keeps its current value.
+
+    The tool reads the metric's current configuration, applies your changes, and saves the whole configuration back. filters and group_bys replace the current lists: pass [] to clear one. Thresholds, notification channels, and the metric type are left as they are.
+
+    Changing lookback_type deletes the metric's run history and backfills it under the new lookback.
+
+    Requires permission to manage the monitor. Metrics deployed from Bigconfig, created from a custom rule, or created by an integration cannot be edited here.
+
+    Args:
+        metric_id: ID of the metric to update
+        name: New display name
+        description: New description
+        lookback_type: DATA_TIME, CLOCK_TIME, or METRIC_TIME
+        lookback_interval_type: Lookback interval unit — only DAYS is supported
+        lookback_interval_value: Lookback window length (e.g. 7)
+        filters: SQL filter expressions; replaces the current list ([] clears it)
+        group_bys: Column names to group by; replaces the current list ([] clears it)
+        schedule_frequency_hours: Run the metric every N hours (N >= 1)
+        named_schedule_id: Run the metric on this named schedule instead of a frequency
+    """
+    requested = {
+        "name": name,
+        "description": description,
+        "lookback_type": lookback_type,
+        "lookback_interval_type": lookback_interval_type,
+        "lookback_interval_value": lookback_interval_value,
+        "filters": filters,
+        "group_bys": group_bys,
+        "schedule_frequency_hours": schedule_frequency_hours,
+        "named_schedule_id": named_schedule_id,
+    }
+    updated_fields = [field for field, value in requested.items() if value is not None]
+    if not updated_fields:
+        return {
+            "error": "No fields to update",
+            "hint": "Provide at least one of: " + ", ".join(requested),
+        }
+
+    change_error = _metric_change_error(
+        schedule_frequency_hours, named_schedule_id, lookback_interval_value
+    )
+    if change_error:
+        return change_error
+
+    lookback_type, lookback_interval_type, lookback_error = _normalize_lookback(
+        lookback_type, lookback_interval_type
+    )
+    if lookback_error:
+        return lookback_error
+
+    client = get_api_client()
+    debug_print(f"Updating metric {metric_id}: {updated_fields}")
+
+    try:
+        current = await client.get_metric(metric_id)
+    except Exception as e:
+        return {"error": f"Error fetching metric {metric_id}: {str(e)}"}
+    if isinstance(current, dict) and current.get("status_code") == 404:
+        return {"error": f"Metric {metric_id} not found"}
+    api_error = _metric_api_error(current)
+    if api_error:
+        return api_error
+    if not isinstance(current, dict) or str(current.get("id")) != str(metric_id):
+        return {"error": f"Unexpected response fetching metric {metric_id}", "response": current}
+
+    config = dict(current)
+    if name is not None:
+        config["name"] = name
+    if description is not None:
+        config["description"] = description
+    if lookback_type is not None:
+        config["lookbackType"] = lookback_type
+    if lookback_interval_type is not None or lookback_interval_value is not None:
+        lookback = dict(config.get("lookback") or {})
+        lookback["intervalType"] = lookback_interval_type or lookback.get(
+            "intervalType", "DAYS_TIME_INTERVAL_TYPE"
+        )
+        if lookback_interval_value is not None:
+            lookback["intervalValue"] = lookback_interval_value
+        config["lookback"] = lookback
+    if filters is not None:
+        config["filters"] = filters
+    if group_bys is not None:
+        config["groupBys"] = group_bys
+    # The legacy scheduleFrequency field wins over metricSchedule when both are set.
+    if schedule_frequency_hours is not None:
+        interval = _hours_interval(schedule_frequency_hours)
+        config["scheduleFrequency"] = interval
+        config["metricSchedule"] = {"scheduleFrequency": interval}
+    if named_schedule_id is not None:
+        config.pop("scheduleFrequency", None)
+        config["metricSchedule"] = {"namedSchedule": {"id": named_schedule_id}}
+
+    try:
+        result = await client.update_metric(config)
+    except Exception as e:
+        return {"error": f"Error updating metric {metric_id}: {str(e)}"}
+    api_error = _metric_api_error(result, saving=True)
+    if api_error:
+        return api_error
+
+    return {
+        "success": True,
+        "message": f"Updated metric {metric_id}: {', '.join(updated_fields)}",
+        "metric_id": metric_id,
+        "updated_fields": updated_fields,
+        "metric": result,
+    }
+
+
+_MAX_METRICS_PER_BULK_UPDATE = 100
+
+
+@mcp.tool()
+async def bulk_update_metrics(
+    metric_ids: List[int],
+    description: Optional[str] = None,
+    lookback_interval_value: Optional[int] = None,
+    filters: Optional[List[str]] = None,
+    group_bys: Optional[List[str]] = None,
+    schedule_frequency_hours: Optional[int] = None,
+    named_schedule_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Apply the same change to several metrics (monitors) at once, for example to move a set of monitors to a new schedule. Only the fields you pass change.
+
+    filters and group_bys replace each metric's current list and cannot be empty here. To clear them, rename metrics, or change the lookback type, call update_metric on each metric.
+
+    Bigeye applies the change to each metric's companion too: the freshness and volume metrics on a table are edited together, and companions show up in companion_metric_ids. Metrics deployed from Bigconfig are skipped and reported as failed.
+
+    Requires permission to manage the monitors.
+
+    Args:
+        metric_ids: IDs of the metrics to update (at most 100 per call)
+        description: New description for every metric
+        lookback_interval_value: Lookback window in days (e.g. 7)
+        filters: SQL filter expressions; replaces each metric's list (must not be empty)
+        group_bys: Column names to group by; replaces each metric's list (must not be empty)
+        schedule_frequency_hours: Run the metrics every N hours (N >= 1)
+        named_schedule_id: Run the metrics on this named schedule instead of a frequency
+    """
+    metric_ids = list(dict.fromkeys(metric_ids or []))
+    if not metric_ids:
+        return {"error": "metric_ids must contain at least one metric ID"}
+    if len(metric_ids) > _MAX_METRICS_PER_BULK_UPDATE:
+        return {
+            "error": f"Too many metrics ({len(metric_ids)}); update at most {_MAX_METRICS_PER_BULK_UPDATE} per call",
+        }
+
+    requested = {
+        "description": description,
+        "lookback_interval_value": lookback_interval_value,
+        "filters": filters,
+        "group_bys": group_bys,
+        "schedule_frequency_hours": schedule_frequency_hours,
+        "named_schedule_id": named_schedule_id,
+    }
+    updated_fields = [field for field, value in requested.items() if value is not None]
+    if not updated_fields:
+        return {
+            "error": "No fields to update",
+            "hint": "Provide at least one of: " + ", ".join(requested),
+        }
+    # The batch endpoint reads an empty value as "leave unchanged", so it cannot clear anything.
+    for field in ("description", "filters", "group_bys"):
+        if requested[field] is not None and not requested[field]:
+            return {
+                "error": f"{field} cannot be empty in a bulk update",
+                "hint": "Use update_metric on each metric to clear it",
+            }
+    change_error = _metric_change_error(
+        schedule_frequency_hours, named_schedule_id, lookback_interval_value
+    )
+    if change_error:
+        return change_error
+
+    changes: Dict[str, Any] = {}
+    if description is not None:
+        changes["description"] = description
+    if lookback_interval_value is not None:
+        changes["lookback"] = {
+            "intervalType": "DAYS_TIME_INTERVAL_TYPE",
+            "intervalValue": lookback_interval_value,
+        }
+    if filters is not None:
+        changes["filters"] = filters
+    if group_bys is not None:
+        changes["groupBys"] = group_bys
+    if schedule_frequency_hours is not None:
+        changes["metricSchedule"] = {"scheduleFrequency": _hours_interval(schedule_frequency_hours)}
+    if named_schedule_id is not None:
+        changes["metricSchedule"] = {"namedSchedule": {"id": named_schedule_id}}
+
+    client = get_api_client()
+    debug_print(f"Bulk updating metrics {metric_ids}: {updated_fields}")
+
+    try:
+        result = await client.bulk_update_metrics(metric_ids, changes)
+    except Exception as e:
+        return {"error": f"Error updating metrics: {str(e)}"}
+    api_error = _metric_api_error(result, saving=True)
+    if api_error:
+        return api_error
+
+    requested_ids = {str(i) for i in metric_ids}
+    successful = [int(i) for i in result.get("successfulMetricIds", [])]
+    failed = [
+        {"metric_id": int(f.get("metricId")), "reason": f.get("reason")}
+        for f in result.get("failedMetricEdits", [])
+    ]
+    updated = [i for i in successful if str(i) in requested_ids]
+    companions = [i for i in successful if str(i) not in requested_ids]
+    message = (
+        f"Updated {len(updated)} of {len(metric_ids)} metrics ({', '.join(updated_fields)})"
+        + (f", plus {len(companions)} companion metrics" if companions else "")
+        + (f"; {len(failed)} failed" if failed else "")
+    )
+    response: Dict[str, Any] = {
+        "success": not failed,
+        "message": message,
+        "updated_metric_ids": updated,
+        "companion_metric_ids": companions,
+        "failed": failed,
+    }
+    if failed:
+        response["error"] = message
+    return response
+
+
+_MAX_METRICS_PER_DELETE = 100
+
+
+@mcp.tool()
+async def delete_metric(
+    metric_ids: List[int],
+) -> Dict[str, Any]:
+    """Delete one or more metrics (monitors) by ID. A deleted metric stops running and cannot be restored from here.
+
+    Autometrics that Bigeye set up automatically (metadata metrics such as freshness and volume) are not deleted: Bigeye moves them to the rejected state instead, which stops them running and keeps Bigeye from re-creating them. Each ID is reported as deleted, rejected, or failed.
+
+    Requires permission to delete the monitors. Metrics deployed from Bigconfig, created from a custom rule, or created by an integration cannot be deleted here.
+
+    Args:
+        metric_ids: IDs of the metrics to delete (at most 100 per call)
+    """
+    metric_ids = list(dict.fromkeys(metric_ids or []))
+    if not metric_ids:
+        return {"error": "metric_ids must contain at least one metric ID"}
+    if len(metric_ids) > _MAX_METRICS_PER_DELETE:
+        return {
+            "error": f"Too many metrics ({len(metric_ids)}); delete at most {_MAX_METRICS_PER_DELETE} per call",
+        }
+
+    client = get_api_client()
+    debug_print(f"Deleting metrics {metric_ids}")
+
+    deleted: List[Dict[str, Any]] = []
+    rejected: List[Dict[str, Any]] = []
+    failed: List[Dict[str, Any]] = []
+    for metric_id in metric_ids:
+        try:
+            # DELETE answers 204 for an id that does not exist, so look the metric up first.
+            before = await client.get_metric(metric_id)
+            if isinstance(before, dict) and before.get("status_code") == 404:
+                failed.append({"metric_id": metric_id, "reason": "Metric not found"})
+                continue
+            api_error = _metric_api_error(before)
+            if api_error:
+                failed.append({"metric_id": metric_id, "reason": api_error["error"]})
+                continue
+            summary = {"metric_id": metric_id, "name": before.get("name")}
+
+            api_error = _metric_api_error(await client.delete_metric(metric_id))
+            if api_error:
+                failed.append({**summary, "reason": api_error["error"]})
+                continue
+
+            after = await client.get_metric(metric_id)
+            if isinstance(after, dict) and after.get("status_code") == 404:
+                deleted.append(summary)
+            elif isinstance(after, dict) and "REJECTED" in str(after.get("metricCreationState", "")):
+                rejected.append(summary)
+            else:
+                failed.append({**summary, "reason": "Metric still exists after the delete request"})
+        except Exception as e:
+            failed.append({"metric_id": metric_id, "reason": str(e)})
+
+    message = f"Deleted {len(deleted)}, rejected {len(rejected)}, failed {len(failed)} of {len(metric_ids)} metrics"
+    response: Dict[str, Any] = {
+        "success": not failed,
+        "message": message,
+        "deleted": deleted,
+        "rejected": rejected,
+        "failed": failed,
+    }
+    if failed:
+        response["error"] = message
+    return response
 
 
 async def _compute_dimension_coverage(
