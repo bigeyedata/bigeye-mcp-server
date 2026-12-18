@@ -185,6 +185,8 @@ To connect to multiple Bigeye instances (e.g. demo and production), create separ
 - **`list_table_metrics`** — List all metrics (monitors) configured on a table
 - **`list_table_level_metrics`** — List metric types that are table-level (vs column-level)
 - **`create_metric`** — Create a new metric (monitor) on a table with validation, enum mapping, and column-type compatibility checks
+- **`update_metric`** — Change a metric's name, description, lookback, filters, group-bys, or schedule; other settings are kept
+- **`delete_metric`** — Delete one or more metrics by ID (autometrics are moved to rejected instead)
 - **`get_table_profile`** — Get data profile report including column statistics and distribution
 - **`create_profile_job`** — Queue a new data profiling job for a table
 - **`get_profile_job_status`** — Check the status of a profiling job
