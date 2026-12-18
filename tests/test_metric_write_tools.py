@@ -234,3 +234,69 @@ async def test_create_metric_still_validates_lookback(api):
     )
     assert "Invalid lookback_type" in result["error"]
     assert calls == []
+
+
+def _batch_bodies(calls):
+    return [body for method, path, body in calls if method == "PUT" and path == "/api/v1/metrics/batch"]
+
+
+@pytest.mark.asyncio
+async def test_bulk_update_sends_only_the_requested_changes(api):
+    route, calls = api
+    route("PUT", "/api/v1/metrics/batch", {"successfulMetricIds": [1, 2], "failedMetricEdits": []})
+
+    result = await server.bulk_update_metrics(
+        metric_ids=[1, 2, 1], schedule_frequency_hours=24, lookback_interval_value=3,
+        filters=["amount > 0"],
+    )
+
+    assert result["success"] is True, result
+    assert result["updated_metric_ids"] == [1, 2]
+    [body] = _batch_bodies(calls)
+    assert body == {
+        "metricIds": [1, 2],
+        "metricConfiguration": {
+            "metricType": {},
+            "lookback": {"intervalType": "DAYS_TIME_INTERVAL_TYPE", "intervalValue": 3},
+            "filters": ["amount > 0"],
+            "metricSchedule": {
+                "scheduleFrequency": {"intervalType": "HOURS_TIME_INTERVAL_TYPE", "intervalValue": 24}
+            },
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_bulk_update_reports_companions_and_failures(api):
+    route, _ = api
+    route("PUT", "/api/v1/metrics/batch", {
+        "successfulMetricIds": ["1", "8"],
+        "failedMetricEdits": [{"metricId": "2", "reason": "Cannot edit a metric from Bigconfig"}],
+    })
+
+    result = await server.bulk_update_metrics(metric_ids=[1, 2], named_schedule_id=4)
+
+    assert result["updated_metric_ids"] == [1]
+    assert result["companion_metric_ids"] == [8]
+    assert result["failed"] == [{"metric_id": 2, "reason": "Cannot edit a metric from Bigconfig"}]
+    assert result["success"] is False
+    assert "1 failed" in result["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [
+        ({"metric_ids": []}, "at least one metric ID"),
+        ({"metric_ids": list(range(1, 102)), "description": "x"}, "Too many metrics"),
+        ({"metric_ids": [1]}, "No fields to update"),
+        ({"metric_ids": [1], "filters": []}, "cannot be empty"),
+        ({"metric_ids": [1], "description": ""}, "cannot be empty"),
+        ({"metric_ids": [1], "schedule_frequency_hours": 2, "named_schedule_id": 3}, "not both"),
+    ],
+)
+async def test_bulk_update_rejects_bad_arguments_without_calling_the_api(api, kwargs, expected):
+    _, calls = api
+    result = await server.bulk_update_metrics(**kwargs)
+    assert expected in result["error"]
+    assert calls == []

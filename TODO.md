@@ -39,8 +39,9 @@
    - Params: `table_name`, `metric_type`, `column_name`, `schema_name`, `table_id`, `name`, `description`, `lookback_type`, `lookback_interval_type`, `lookback_interval_value`, `filters`, `group_bys`
    - Includes: metric type validation, column type compatibility checks, lookback enum mapping, error propagation
 
-   ~~**update_metric, delete_metric**~~ ✅ Implemented
+   ~~**update_metric, bulk_update_metrics, delete_metric**~~ ✅ Implemented
    - `update_metric`: name, description, lookback, filters, group-bys, schedule; read-modify-write of the full configuration
+   - `bulk_update_metrics`: `PUT /api/v1/metrics/batch`, a patch that cannot clear fields; also edits freshness/volume companions
    - `delete_metric`: one or more IDs; autometrics are moved to rejected instead of deleted
    - Not covered: thresholds, notification channels, muting (`mutedUntilEpochSeconds` is read-only on the metric configuration)
 

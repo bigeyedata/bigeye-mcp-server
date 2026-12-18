@@ -1932,6 +1932,23 @@ class BigeyeAPIClient:
             json_data=metric_configuration,
         )
 
+    async def bulk_update_metrics(
+        self, metric_ids: List[int], changes: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Apply the same changes to several metrics via PUT /api/v1/metrics/batch.
+
+        Unlike the single-metric update this is a patch: the endpoint applies only
+        the fields set in metricConfiguration and treats empty lists and strings as
+        "leave unchanged".
+        """
+        # metricType is a required proto2 field; the batch edit ignores its value.
+        configuration = {"metricType": {}, **changes}
+        return await self.make_request(
+            "/api/v1/metrics/batch",
+            method="PUT",
+            json_data={"metricIds": metric_ids, "metricConfiguration": configuration},
+        )
+
     async def delete_metric(self, metric_id: int) -> Dict[str, Any]:
         """Delete a metric via DELETE /api/v1/metrics/{id}.
 
