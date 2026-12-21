@@ -357,6 +357,12 @@ With `MCP_TRANSPORT=streamable-http`, the server is also an OAuth 2.1 resource s
 - Bearer tokens are validated against `<instance>/api/v1/oauth2/tokeninfo` (cached ~60s by token hash) and sent only to that instance.
 - Tokens that are not 43 base64url characters are rejected with `401` without calling `tokeninfo`, and rejected tokens are remembered for 30s (by token hash), so repeated bad tokens cost one lookup. A `tokeninfo` outage (`503`) is never cached.
 
+### Limited access
+
+A user can approve an OAuth client with only some of their permissions. `tokeninfo` then returns them as `permissions` (`["DATA_ASSET:VIEW", "ISSUE:MANAGE"]`), and `tools/list` leaves out the tools that token can't use. No `permissions` field, or `null`, means full access. This only keeps the tool list useful; Bigeye itself enforces the permissions.
+
+When you add a tool, or make one call a new endpoint, update its entry in `TOOL_PERMISSIONS` (`tool_permissions.py`). A test fails if a tool has no entry.
+
 ### Workspaces over OAuth
 
 OAuth tokens are user-scoped, so a workspace is resolved per request: an explicit `workspace_id` tool argument, then the user's saved default (`latestWorkspaceId` user preference, read from `/auth`), then their only workspace; otherwise the tool returns a message listing the workspaces. Use `list_workspaces` to see them and `switch_workspace` to save a default (it is the same preference the Bigeye web app uses to choose the workspace it opens in).

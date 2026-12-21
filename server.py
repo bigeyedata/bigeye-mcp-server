@@ -30,6 +30,7 @@ from oauth_resource import OAuthResourceMiddleware
 from request_credentials import DisallowedUrlError, current_credentials, normalize_url
 from lineage_tracker import AgentLineageTracker
 from telemetry import init_telemetry, instrument_tools
+from tool_permissions import install_tool_filter
 
 # ---------------------------------------------------------------------------
 # Metric type → column type applicability
@@ -387,6 +388,7 @@ def _tool(*targs, **tkwargs):
 
 
 mcp.tool = _tool
+install_tool_filter(mcp)
 
 # Debug function
 def debug_print(message: str):

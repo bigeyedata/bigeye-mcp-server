@@ -1,6 +1,6 @@
 import os
 from contextvars import ContextVar
-from typing import FrozenSet, Optional
+from typing import FrozenSet, List, Optional
 from typing_extensions import NotRequired, TypedDict
 from urllib.parse import urlsplit
 
@@ -16,6 +16,8 @@ class RequestCredentials(TypedDict):
     # Stable Bigeye user id (tokeninfo `sub`) for OAuth requests. Unlike the bearer
     # token it survives refresh, so per-user server state can be keyed on it.
     user_id: NotRequired[str]
+    # Approved "DOMAIN:ACTION" pairs for a Limited-access OAuth token. Absent means Full.
+    permissions: NotRequired[List[str]]
 
 
 class DisallowedUrlError(ValueError):
