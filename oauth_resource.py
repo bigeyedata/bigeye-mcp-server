@@ -23,6 +23,7 @@ import httpx
 from starlette.responses import JSONResponse
 
 from request_credentials import current_credentials
+from tool_permissions import permissions_from_tokeninfo
 
 MCP_SCOPE = "bigeye:mcp"
 # Clients request the scope named in the 401 challenge, and datawatch only issues a refresh
@@ -341,6 +342,9 @@ class OAuthResourceMiddleware:
         sub = info.get("sub")
         if isinstance(sub, (str, int)) and not isinstance(sub, bool) and str(sub).strip():
             credentials["user_id"] = str(sub).strip()
+        permissions = permissions_from_tokeninfo(info)
+        if permissions is not None:
+            credentials["permissions"] = permissions
         ctx = current_credentials.set(credentials)
         # Rewrite so the single FastMCP app serves every instance. FastMCP routes
         # exactly "/mcp" with no redirect; clients drop Authorization on redirects.
