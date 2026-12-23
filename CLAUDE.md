@@ -32,6 +32,7 @@
 - The Bigeye API returns `issue` (singular) as the response key, not `issues` (plural)
 - Issue fields like `tableName`/`schemaName` are nested in `metricMetadata`, not at top level
 - Glossary term listing is `POST /api/v1/glossary-terms/fetch`, not a `GET` with query params, matching `GlossaryTermResource.fetch`. Link/unlink/fetch-for-entities request bodies wrap the ref list under the key `refs`, not `entityRefs`. `PUT /api/v1/glossary-terms/{id}` is a full field replacement, not a patch — omitted fields are left alone, but a provided `synonyms` list replaces the whole list, so adding one synonym requires fetching the term first and sending back the full merged list.
+- Catalog attributes: `POST /api/v1/catalog-attributes/set` and `/set/bulk` replace the entity's whole attribute set, deleting any key left out. `/set/bulk` with `"merge": true` (Bigeye 2.102.0+) changes only the listed keys, but older versions ignore the flag and replace, so always write through `merge_catalog_attributes`, which checks for support first. `/get/bulk` silently omits entities that are missing or not viewable. Tables are `CATALOG_ENTITY_TYPE_DATASET` and columns are `CATALOG_ENTITY_TYPE_FIELD`. For people attributes, read `principalValues`; `value` is empty.
 
 ## Roadmap
 
