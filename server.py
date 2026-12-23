@@ -5068,6 +5068,335 @@ async def get_entity_glossary_terms(
         return {"error": True, "message": f"Error getting glossary terms for entity: {str(e)}"}
 
 
+# ---------------------------------------------------------------------------
+# Catalog Attribute Tools
+# ---------------------------------------------------------------------------
+
+# The API's names for tables and columns are DATASET and FIELD.
+_CATALOG_ENTITY_TYPE_MAP = {
+    "SOURCE": "CATALOG_ENTITY_TYPE_SOURCE",
+    "SCHEMA": "CATALOG_ENTITY_TYPE_SCHEMA",
+    "TABLE": "CATALOG_ENTITY_TYPE_DATASET",
+    "COLUMN": "CATALOG_ENTITY_TYPE_FIELD",
+    "GLOSSARY_TERM": "CATALOG_ENTITY_TYPE_GLOSSARY_TERM",
+}
+
+# Matches MAX_BULK_CATALOG_ATTRIBUTE_ENTITIES in the backend.
+_MAX_CATALOG_ATTRIBUTE_ENTITIES = 1000
+_MAX_CATALOG_ATTRIBUTE_WRITES = 100  # MAX_BULK_SET_CATALOG_ATTRIBUTE_ENTITIES
+
+
+def _strip_enum_prefix(value: Optional[str], prefix: str) -> Optional[str]:
+    """Shorten an enum name, returning None for unset and UNSPECIFIED values."""
+    if not value or value == f"{prefix}UNSPECIFIED":
+        return None
+    return value.removeprefix(prefix)
+
+
+def _format_principal(principal: Dict[str, Any]) -> Dict[str, Any]:
+    """Flatten a PrincipalRef: a Bigeye user, a group, or a bare email address."""
+    for kind in ("user", "group"):
+        ref = principal.get(kind)
+        if ref:
+            return {"type": kind, "id": ref.get("id"), "name": ref.get("displayName")}
+    return {"type": "email", "email": principal.get("email")}
+
+
+def _format_pending_change(approval: Dict[str, Any]) -> Dict[str, Any]:
+    pending: Dict[str, Any] = {
+        "proposed_value": approval.get("proposedValue"),
+        "requested_by": (approval.get("requestedBy") or {}).get("displayName"),
+        "issue_id": approval.get("issueId"),
+    }
+    principals = approval.get("proposedPrincipalValues")
+    if principals:
+        # For people attributes the raw value is an internal encoding.
+        pending["proposed_value"] = [_format_principal(p) for p in principals]
+    return pending
+
+
+def _format_catalog_attribute(attribute: Dict[str, Any]) -> Dict[str, Any]:
+    attribute_type = _strip_enum_prefix(attribute.get("type"), "CATALOG_ATTRIBUTE_TYPE_")
+    formatted: Dict[str, Any] = {
+        "key": attribute.get("key"),
+        "display_name": attribute.get("displayName") or None,
+        "type": attribute_type,
+        "value": attribute.get("value"),
+    }
+    if attribute_type == "PEOPLE":
+        # The API leaves "value" empty for people; an empty list means explicitly no one.
+        formatted["value"] = [_format_principal(p) for p in attribute.get("principalValues") or []]
+    approval = attribute.get("pendingChangeApproval")
+    if approval:
+        formatted["pending_change"] = _format_pending_change(approval)
+    return formatted
+
+
+def _format_catalog_attribute_definition(definition: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "key": definition.get("key"),
+        "display_name": definition.get("displayName") or None,
+        "type": _strip_enum_prefix(definition.get("type"), "CATALOG_ATTRIBUTE_TYPE_"),
+        "allowed_values": definition.get("allowedValues", []),
+        "semantic_role": _strip_enum_prefix(
+            definition.get("semanticRole"), "CATALOG_ATTRIBUTE_SEMANTIC_ROLE_"
+        ),
+        "target_values": definition.get("targetValues", []),
+        "applies_to": [
+            _strip_enum_prefix(t, "DATA_NODE_TYPE_") for t in definition.get("showsOnNodeTypes", [])
+        ],
+        "applies_to_custom_node_type_ids": definition.get("showsOnCustomNodeTypeIds", []),
+        "read_only": bool(definition.get("readOnlyInUi")),
+        "requires_approval": bool(definition.get("requiresApproval")),
+        "provided_by_bigeye": bool(definition.get("providedByBigeye")),
+    }
+
+
+def _parse_principal(value: Any) -> Dict[str, Any]:
+    """Turn a person, in the form _format_principal returns or a bare email, into a PrincipalRef."""
+    if isinstance(value, str) and "@" in value:
+        return {"email": value}
+    if isinstance(value, dict):
+        kind = value.get("type")
+        if kind in ("user", "group") and value.get("id") is not None:
+            return {kind: {"id": int(value["id"])}}
+        if kind == "email" and value.get("email"):
+            return {"email": value["email"]}
+    raise ValueError(
+        f'invalid person {value!r}: use {{"type": "user", "id": 3}}, {{"type": "group", "id": 4}} or an email address'
+    )
+
+
+def _build_catalog_attribute(definition: Dict[str, Any], value: Any) -> Dict[str, Any]:
+    """Build the API's form of an attribute. Bigeye checks the value against the definition."""
+    key = definition["key"]
+    attribute_type = _strip_enum_prefix(definition.get("type"), "CATALOG_ATTRIBUTE_TYPE_")
+    if attribute_type == "PEOPLE":
+        people = value if isinstance(value, list) else [value]
+        return {"key": key, "principalValues": [_parse_principal(p) for p in people]}
+    if attribute_type == "MULTI_SELECT":
+        return {"key": key, "value": json.dumps(value if isinstance(value, list) else [value])}
+    if isinstance(value, bool):
+        return {"key": key, "value": "true" if value else "false"}
+    if value is None or isinstance(value, (list, dict)) or not str(value).strip():
+        raise ValueError("needs a single, non-empty value (attributes can't be removed with this tool)")
+    return {"key": key, "value": str(value)}
+
+
+@mcp.tool()
+async def list_catalog_attribute_definitions() -> Dict[str, Any]:
+    """List the catalog attributes defined in the workspace: built-in ones such as Owner, Certification, Critical Data Element and Sensitivity, plus custom ones.
+
+    Use this to learn which attributes exist, what values they allow, and what they mean.
+    Use get_catalog_attributes to read the values set on specific assets.
+
+    In each definition:
+    - semantic_role CERTIFICATION marks the attribute the workspace certifies data with, and
+      target_values lists the values that count as certified. Check this rather than assuming
+      it is bigeye.certification, because a workspace can use its own attribute.
+    - applies_to lists the kinds of asset the attribute is for. If it and
+      applies_to_custom_node_type_ids are both empty, it applies to all of them.
+    """
+    client = get_api_client()
+
+    try:
+        result = await client.list_catalog_attribute_definitions()
+        if isinstance(result, dict) and result.get("error"):
+            return {
+                "error": f"API error (status {result.get('status_code', 'unknown')}): {result.get('message', 'Unknown error')}",
+            }
+
+        definitions = [
+            _format_catalog_attribute_definition(d) for d in result.get("definitions", [])
+        ]
+        return {"total_returned": len(definitions), "definitions": definitions}
+
+    except Exception as e:
+        return {"error": True, "message": f"Error listing catalog attribute definitions: {str(e)}"}
+
+
+@mcp.tool()
+async def get_catalog_attributes(
+    entity_type: str,
+    entity_ids: List[int],
+) -> Dict[str, Any]:
+    """Get the catalog attributes (governance context) set on one or more assets: owner, certification, critical data element, sensitivity, data steward and any custom attributes.
+
+    Use this to answer questions like "is this table certified?" or "who owns these columns?".
+    Resolve names to IDs first with search_tables, search_columns or search_schemas. Pass many
+    IDs in one call rather than calling once per asset.
+
+    Reading the results:
+    - An attribute that isn't listed has no value on that asset. That is not the same as a
+      negative value: no sensitivity means never scanned, while "None" means scanned and
+      nothing sensitive was found.
+    - If owner isn't listed, the asset may inherit one from its parent (column, table, schema,
+      source), so check the parent. An owner with an empty list means explicitly no owner.
+    - Which values count as certified is set per workspace; see list_catalog_attribute_definitions.
+    - pending_change is an edit waiting for approval. The current value still applies.
+
+    Args:
+        entity_type: Type of all the given assets: SOURCE, SCHEMA, TABLE, COLUMN, or GLOSSARY_TERM
+        entity_ids: IDs of the assets (up to 1000)
+    """
+    normalized_type = _CATALOG_ENTITY_TYPE_MAP.get(entity_type.upper())
+    if normalized_type is None:
+        return {
+            "error": f"Invalid entity_type: {entity_type}",
+            "valid_values": list(_CATALOG_ENTITY_TYPE_MAP),
+        }
+    ids = list(dict.fromkeys(entity_ids))
+    if not ids:
+        return {"error": "entity_ids is required"}
+    if len(ids) > _MAX_CATALOG_ATTRIBUTE_ENTITIES:
+        return {
+            "error": f"Too many entity_ids: {len(ids)} (maximum {_MAX_CATALOG_ATTRIBUTE_ENTITIES} per call)",
+        }
+
+    client = get_api_client()
+
+    try:
+        result = await client.get_catalog_attributes_bulk(
+            entity_refs=[{"entityType": normalized_type, "entityId": i} for i in ids],
+        )
+        if isinstance(result, dict) and result.get("error"):
+            return {
+                "error": f"API error (status {result.get('status_code', 'unknown')}): {result.get('message', 'Unknown error')}",
+            }
+
+        entities = [
+            {
+                # int64 ids can arrive as JSON strings
+                "entity_id": int(r["entityId"]),
+                "attributes": [_format_catalog_attribute(a) for a in r.get("attributes", [])],
+            }
+            for r in result.get("responses", [])
+        ]
+        response: Dict[str, Any] = {
+            "entity_type": entity_type.upper(),
+            "total_returned": len(entities),
+            "entities": entities,
+        }
+        returned = {e["entity_id"] for e in entities}
+        missing = [i for i in ids if i not in returned]
+        if missing:
+            # The API omits these without saying which it was.
+            response["not_found_or_no_access"] = missing
+        return response
+
+    except Exception as e:
+        return {"error": True, "message": f"Error getting catalog attributes: {str(e)}"}
+
+
+@mcp.tool()
+async def set_catalog_attributes(
+    entity_type: str,
+    entity_ids: List[int],
+    attributes: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Set catalog attributes, such as certification, owner or critical data element, on one or more assets. The same values go on every asset given. Attributes you don't list are kept.
+
+    People and AI agents rely on these to decide which data to trust, so only set what the user
+    asked for, and confirm the assets and values with them first.
+
+    Call list_catalog_attribute_definitions first for the keys, types and allowed values. Read-only
+    attributes such as bigeye.sensitivity can't be set, and attributes can't be removed.
+
+    Each asset succeeds or fails on its own, so check "failed". An asset where changing an
+    attribute needs approval keeps its current value, shown with a pending_change: tell the user
+    it is waiting for approval, not that it was set.
+
+    Args:
+        entity_type: Type of all the given assets: SOURCE, SCHEMA, TABLE, COLUMN, or GLOSSARY_TERM
+        entity_ids: IDs of the assets (up to 100)
+        attributes: Values by attribute key (not display name), e.g.
+            {"bigeye.certification": "Certified", "bigeye.critical_data_element": true}.
+            - MULTI_SELECT takes a list, and DATE takes YYYY-MM-DD.
+            - PEOPLE takes a list of {"type": "user", "id": 3}, {"type": "group", "id": 4} or email
+              addresses. Use the id for anyone with a Bigeye account; emails are for people without one.
+            - A list replaces the attribute's current list, so to add someone, include the people
+              get_catalog_attributes already shows. An empty owner list means explicitly no owner.
+    """
+    normalized_type = _CATALOG_ENTITY_TYPE_MAP.get(entity_type.upper())
+    if normalized_type is None:
+        return {
+            "error": f"Invalid entity_type: {entity_type}",
+            "valid_values": list(_CATALOG_ENTITY_TYPE_MAP),
+        }
+    ids = list(dict.fromkeys(entity_ids))
+    if not ids:
+        return {"error": "entity_ids is required"}
+    if len(ids) > _MAX_CATALOG_ATTRIBUTE_WRITES:
+        return {
+            "error": f"Too many entity_ids: {len(ids)} (maximum {_MAX_CATALOG_ATTRIBUTE_WRITES} per call)",
+        }
+    if not attributes:
+        return {"error": "attributes is required"}
+
+    client = get_api_client()
+
+    try:
+        result = await client.list_catalog_attribute_definitions()
+        if result.get("error"):
+            return {
+                "error": f"API error (status {result.get('status_code', 'unknown')}): {result.get('message', 'Unknown error')}",
+            }
+        definitions = result.get("definitions", [])
+        by_key = {d["key"].lower(): d for d in definitions}
+
+        # The API accepts unknown keys and would store a typo as a new attribute.
+        built = []
+        for key, value in attributes.items():
+            definition = by_key.get(key.lower())
+            if definition is None:
+                response: Dict[str, Any] = {"error": f"No catalog attribute has the key {key!r}. Nothing was changed."}
+                matches = [
+                    d["key"] for d in definitions if (d.get("displayName") or "").lower() == key.lower()
+                ]
+                if matches:
+                    response["did_you_mean"] = matches
+                return response
+            try:
+                built.append(_build_catalog_attribute(definition, value))
+            except (ValueError, TypeError) as e:
+                return {"error": f"{definition['key']}: {e}. Nothing was changed."}
+
+        result = await client.merge_catalog_attributes(
+            entity_refs=[{"entityType": normalized_type, "entityId": i} for i in ids],
+            attributes=built,
+        )
+        if result.get("error"):
+            if "status_code" in result:
+                return {"error": f"API error (status {result['status_code']}): {result.get('message')}"}
+            return {"error": result.get("message", "Unknown error")}
+
+        changed = {
+            int(m["entity"]["entityId"]): m.get("attributesChanged", 0)
+            for m in result.get("mergeResults", [])
+        }
+        requested = {a["key"].lower() for a in built}
+        updated = [
+            {
+                "entity_id": int(r["entityId"]),
+                "attributes_changed": changed.get(int(r["entityId"])),
+                "attributes": [
+                    _format_catalog_attribute(a)
+                    for a in r.get("attributes", [])
+                    if (a.get("key") or "").lower() in requested
+                ],
+            }
+            for r in result.get("successes", [])
+        ]
+        failed = [
+            {"entity_id": int(f["entity"]["entityId"]), "reason": f.get("reason")}
+            for f in result.get("failures", [])
+        ]
+        return {"entity_type": entity_type.upper(), "succeeded": updated, "failed": failed}
+
+    except Exception as e:
+        return {"error": True, "message": f"Error setting catalog attributes: {str(e)}"}
+
+
 @mcp.tool()
 async def list_data_classes(
     search: Optional[str] = None,

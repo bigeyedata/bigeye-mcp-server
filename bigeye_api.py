@@ -2312,6 +2312,92 @@ class BigeyeAPIClient:
             json_data={"refs": entity_refs},
         )
 
+    async def list_catalog_attribute_definitions(self) -> Dict[str, Any]:
+        """List the workspace's attribute definitions via GET /api/v1/catalog-attributes/definition.
+
+        Workspace is resolved from the x-bigeye-workspace-id header.
+        """
+        return await self.make_request("/api/v1/catalog-attributes/definition")
+
+    async def get_catalog_attributes_bulk(
+        self,
+        entity_refs: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Get the attributes of up to 1000 entities via POST /api/v1/catalog-attributes/get/bulk.
+
+        Entities that don't exist or that the caller can't view are left out of the
+        response rather than reported as errors.
+
+        Args:
+            entity_refs: List of {"entityType": "CATALOG_ENTITY_TYPE_...", "entityId": int} refs
+        """
+        return await self.make_request(
+            "/api/v1/catalog-attributes/get/bulk",
+            method="POST",
+            json_data={"entities": entity_refs},
+        )
+
+    async def _check_catalog_attribute_merge(self, entity_ref: Dict[str, Any]) -> Dict[str, Any]:
+        """Check that set/bulk honors ``merge``. Returns {} if so, otherwise an error dict.
+
+        Bigeye before 2.102.0 ignores the unknown ``merge`` field and replaces instead,
+        deleting every attribute the request doesn't list. No endpoint reports the version,
+        so this sends an entry every version rejects before touching the entity: only merge
+        mode checks for blank keys, and other versions stop at the overlong one.
+        """
+        result = await self.make_request(
+            "/api/v1/catalog-attributes/set/bulk",
+            method="POST",
+            json_data={
+                "entities": [
+                    {**entity_ref, "attributes": [{"key": "", "value": ""}, {"key": "x" * 251, "value": ""}]}
+                ],
+                "merge": True,
+            },
+        )
+        if result.get("error"):
+            return result
+        reasons = [f.get("reason") or "" for f in result.get("failures", [])]
+        if len(reasons) == 1 and "blank" in reasons[0].lower():
+            return {}
+        return {
+            "error": True,
+            "message": (
+                "This Bigeye version can't update individual catalog attributes without replacing "
+                "all of them (needs 2.102.0 or later). Nothing was changed."
+            ),
+        }
+
+    async def merge_catalog_attributes(
+        self,
+        entity_refs: List[Dict[str, Any]],
+        attributes: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Set attributes on up to 100 entities, keeping their others, via POST /api/v1/catalog-attributes/set/bulk.
+
+        Each entity succeeds or fails on its own; see ``failures`` in the response.
+
+        Args:
+            entity_refs: List of {"entityType": "CATALOG_ENTITY_TYPE_...", "entityId": int} refs
+            attributes: List of {"key": ..., "value": str} or, for people attributes,
+                {"key": ..., "principalValues": [PrincipalRef]}
+        """
+        unsupported = await self._check_catalog_attribute_merge(entity_refs[0])
+        if unsupported:
+            return unsupported
+        result = await self.make_request(
+            "/api/v1/catalog-attributes/set/bulk",
+            method="POST",
+            json_data={
+                "entities": [{**ref, "attributes": attributes} for ref in entity_refs],
+                "merge": True,
+            },
+        )
+        if result.get("error") and "status_code" not in result:
+            # No response, e.g. a timeout. Entities commit one by one, so some may be done.
+            result["message"] += ". Some changes may have been applied; read the attributes to check."
+        return result
+
     async def search_lineage_v2(
         self,
         search_string: str,

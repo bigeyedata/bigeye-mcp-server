@@ -255,6 +255,12 @@ To connect to multiple Bigeye instances (e.g. demo and production), create separ
 - **`get_glossary_term_links`** — List the entities linked to a term
 - **`get_entity_glossary_terms`** — List the terms linked to an entity
 
+### Catalog Attributes
+
+- **`list_catalog_attribute_definitions`** — List the attributes defined in the workspace (built-in and custom), with their types, allowed values, and which values count as certified
+- **`get_catalog_attributes`** — Get the owner, certification, critical data element, sensitivity, and custom attributes set on up to 1000 sources, schemas, tables, columns, or glossary terms
+- **`set_catalog_attributes`** — Set attributes on up to 100 assets, keeping their other attributes (needs Bigeye 2.102.0 or later)
+
 ### System
 
 - **`get_health_status`** — Check the health and connectivity of the Bigeye API
